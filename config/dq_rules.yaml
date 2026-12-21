@@ -1,49 +1,74 @@
-null_checks:
-  transactions:
-    - transaction_id
-    - account_id
-    - transaction_date
-    - amount
-    - transaction_type
-    - currency
+dq_rules:
+  duplicate_transactions:
+    code: DUPLICATE_DEDUPED
+    enabled: true
+    action: DEDUPLICATE_AND_AUDIT
+    description: >
+      Duplicate transaction IDs are resolved using retry metadata.
+      Non-retry records take precedence. If all records are retries,
+      the earliest transaction timestamp is retained.
+      Duplicate groups larger than two are flagged for investigation.
 
-type_checks:
-  transactions:
-    amount: decimal
-    transaction_date: date
+  orphaned_transactions:
+    code: ORPHANED_ACCOUNT
+    enabled: true
+    action: QUARANTINE
+    description: >
+      Transactions referencing accounts that do not exist in the
+      standardised accounts dataset are quarantined.
 
-domain_checks:
-  transaction_type:
-    allowed:
-      - DEBIT
-      - CREDIT
-      - FEE
-      - REVERSAL
-    dq_flag: TYPE_MISMATCH
+  invalid_types:
+    code: TYPE_MISMATCH
+    enabled: true
+    action: QUARANTINE
+    description: >
+      Required fields that cannot be converted into their expected
+      data types are quarantined.
 
-currency_normalisation:
-  target_value: ZAR
-  accepted_values:
-    - ZAR
-    - RAND
-    - R
-    - ZA RAND
-  dq_flag: CURRENCY_VARIANT
+  invalid_dates:
+    code: DATE_FORMAT
+    enabled: true
+    action: NORMALISE_OR_QUARANTINE
+    description: >
+      Recognised date formats are standardised. Dates that cannot
+      be parsed are quarantined.
 
-date_format_checks:
-  transactions:
-    - transaction_date
+  currency_variants:
+    code: CURRENCY_VARIANT
+    enabled: true
+    action: NORMALISE
+    accepted_values:
+      - ZAR
+      - zar
+      - R
+      - r
+      - RAND
+      - rand
+      - RANDS
+      - rands
+      - "710"
+    standard_value: ZAR
+    description: >
+      Recognised representations of South African Rand are
+      standardised to ZAR.
 
-referential_integrity:
-  transactions:
-    - field: account_id
-      references_table: accounts
-      references_field: account_id
-      dq_flag: ORPHANED_ACCOUNT
+  missing_required_fields:
+    code: NULL_REQUIRED
+    enabled: true
+    action: QUARANTINE
+    description: >
+      Records missing mandatory identifiers or required business
+      fields are quarantined.
+
+  optional_fields:
+    action: PRESERVE_NULL
+    description: >
+      Missing optional fields are retained as null and are not
+      automatically quarantined.
 
 valid_dq_flags:
-  - ORPHANED_ACCOUNT
   - DUPLICATE_DEDUPED
+  - ORPHANED_ACCOUNT
   - TYPE_MISMATCH
   - DATE_FORMAT
   - CURRENCY_VARIANT

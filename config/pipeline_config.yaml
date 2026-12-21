@@ -1,3 +1,11 @@
+project:
+  name: nedbank-data-engineering-challenge
+  environment: local
+
+pipeline:
+  mode: batch
+  fail_on_error: true
+
 input:
   accounts_path: data/input/accounts.csv
   transactions_path: data/input/transactions.jsonl
@@ -7,11 +15,25 @@ output:
   bronze_path: data/output/bronze
   silver_path: data/output/silver
   gold_path: data/output/gold
+  quarantine_path: data/output/quarantine
+  duplicate_audit_path: data/output/audit/duplicates
   dq_report_path: data/output/dq_report.json
 
+streaming:
+  enabled: true
+  input_path: data/stream
+  output_path: data/output/stream_gold
+  processing_interval_seconds: 10
+  recent_transactions_limit: 50
+
 spark:
+  app_name: nedbank-data-engineering-pipeline
   master: local[2]
-  app_name: nedbank-de-pipeline
+  shuffle_partitions: 2
+  default_parallelism: 2
+  session_timezone: UTC
+  ui_enabled: false
+  parquet_compression: snappy
 
 dq:
   rules_path: config/dq_rules.yaml

@@ -1,4 +1,6 @@
-# Stage 1 Pack -- File Manifest
+# Original Stage 1 Challenge Pack — File Manifest
+
+This document records the contents and file sizes of the original Stage 1 challenge distribution. It is retained for historical reference and provenance. It does not represent the current structure or file sizes of the rebuilt repository.
 
 | Path | Size |
 |---|---|

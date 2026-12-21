@@ -1,5 +1,10 @@
 .venv/
+data/input/
+data/config/
+data/stream/
 data/output/
+backups/
+*.backup
 spark-4.1.1-bin-hadoop3/
 spark-4.1.1-bin-hadoop3.tgz
 __pycache__/

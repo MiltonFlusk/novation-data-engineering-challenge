@@ -1,37 +1,58 @@
-from pathlib import Path
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, countDistinct
+"""Inspect published Gold Delta table schemas and record counts."""
 
-BASE_DIR = Path(__file__).resolve().parents[1]
-GOLD_DIR = BASE_DIR / "data" / "output" / "gold"
-
-spark = (
-    SparkSession.builder
-    .appName("Check Gold Schema")
-    .master("local[2]")
-    .getOrCreate()
+from pipeline.config_loader import (
+    load_pipeline_config,
+    resolve_path,
 )
 
-tables = {
-    "dim_accounts": GOLD_DIR / "dim_accounts",
-    "dim_customers": GOLD_DIR / "dim_customers",
-    "fact_transactions": GOLD_DIR / "fact_transactions",
-}
+from pipeline.spark_session import (
+    create_spark_session,
+    stop_spark_session,
+)
 
-for name, path in tables.items():
-    print("\n" + "=" * 80)
-    print(name)
-    print("=" * 80)
 
-    df = spark.read.parquet(str(path))
+def main():
+    config = load_pipeline_config()
+    gold_dir = resolve_path(config["output"]["gold_path"])
 
-    print("Row count:", df.count())
-    print("Column count:", len(df.columns))
-    print("Columns:")
-    for c in df.columns:
-        print(" -", c)
+    tables = {
+        "dim_accounts": gold_dir / "dim_accounts",
+        "dim_customers": gold_dir / "dim_customers",
+        "fact_transactions": gold_dir / "fact_transactions",
+    }
 
-    print("\nSchema:")
-    df.printSchema()
+    spark = create_spark_session("Gold Schema Inspection")
 
-spark.stop()
+    try:
+        for name, path in tables.items():
+            print("\n" + "=" * 80)
+            print(name)
+            print("=" * 80)
+
+            if not path.is_dir():
+                raise FileNotFoundError(
+                    f"Gold Delta table not found: {path}"
+                )
+
+            df = (
+                spark.read
+                .format("delta")
+                .load(str(path))
+            )
+
+            print("Row count:", df.count())
+            print("Column count:", len(df.columns))
+
+            print("Columns:")
+            for column in df.columns:
+                print(" -", column)
+
+            print("\nSchema:")
+            df.printSchema()
+
+    finally:
+        stop_spark_session()
+
+
+if __name__ == "__main__":
+    main()

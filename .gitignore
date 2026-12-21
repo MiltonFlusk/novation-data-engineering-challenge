@@ -1,13 +1,44 @@
-# Pipeline output — never commit these.
-# The scoring system provides the output directory via volume mount;
-# any output baked into your image is unreachable.
-output/
+# Original challenge datasets — preserve locally, do not commit
+data/input/
+
+# Local runtime configuration copies
+data/config/
+
+# Generated pipeline outputs
+data/output/
+
+# Local validation outputs
+data/batch_validation_output/
+data/validation_output/
+
+# Additional Stage 2 validation outputs
+data/validation_stage2/
+data/validation_stage2_corrected/
+data/validation_stage2_single_mount/
+data/validation_stage2_single_mount_spill/
+data/validation_stage2_default_env/
+
+# Temporary Spark data
+data/temp/
+data/spark-local/
+data/spark-temp/
+
+# Historical backups — preserve locally, do not commit
+backups/
+*.backup
+
+# Streaming test data
+data/stream/
+stream/*.jsonl
+
+# Local Docker mount artefacts
+data/config;C/
+data/input;C/
+data/stream;C/
 
 # Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
 .Python
 
 # Virtual environments
@@ -15,10 +46,7 @@ __pycache__/
 venv/
 env/
 
-# macOS
-.DS_Store
-
-# Editor / IDE
+# IDE and editor files
 .vscode/
 .idea/
 *.swp
@@ -27,17 +55,22 @@ env/
 # Jupyter
 .ipynb_checkpoints/
 
-# Stream data (Stage 3) — provided via Docker mount during scoring
-stream/*.jsonl
-
 # Test artefacts
 .pytest_cache/
 
-data/output/
+# Local diagnostic scripts
+tests/inspect_transaction_plan.py
+
+# Local Spark distributions
 spark-4.1.1-bin-hadoop3/
 spark-4.1.1-bin-hadoop3.tgz
-.venv/
-__pycache__/
-*.pycdata/input/
-data/output/
-data/stream/
+
+# Operating system
+.DS_Store
+
+# Local diagnostic backups
+*.bak
+
+# Local diagnostic artefacts
+/call
+/pipeline/transform.py.whitespace-backup
