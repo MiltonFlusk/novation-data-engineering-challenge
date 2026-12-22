@@ -1,594 +1,908 @@
+"""Build, validate, and publish the Nedbank challenge Gold layer.
+
+Gold is built from the validated Silver Delta tables. Surrogate keys are
+deterministic and stable across reruns because they are generated from
+SHA-256 hashes of the corresponding natural keys. The existing Silver
+DQ report is preserved; Gold metrics are added to it rather than
+replacing its detailed metrics.
+"""
+
 import json
 import os
-import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-import yaml
-from delta import configure_spark_with_delta_pip
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import (
-    col,
-    concat_ws,
-    current_date,
-    date_format,
-    floor,
-    length,
-    lit,
-    monotonically_increasing_id,
-    months_between,
-    regexp_extract,
-    to_date,
-    to_timestamp,
-    trim,
-    upper,
-    when,
-)
+from pyspark.sql import functions as F
+from pyspark import StorageLevel
+from pyspark.sql.types import DateType, StructType
 
-# ==================================================
-# CONFIG
-# ==================================================
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+from pipeline.config_loader import load_pipeline_config, resolve_path
+from pipeline.spark_session import create_spark_session
 
 
-def get_data_root():
-    docker_data_root = Path("/data")
+CUSTOMER_COLUMNS = [
+    "customer_sk", "customer_id", "gender", "province", "income_band",
+    "segment", "risk_score", "kyc_status", "age_band",
+]
 
-    if docker_data_root.exists():
-        return docker_data_root
+ACCOUNT_COLUMNS = [
+    "account_sk", "account_id", "customer_id", "account_type",
+    "account_status", "open_date", "product_tier", "digital_channel",
+    "credit_limit", "current_balance", "last_activity_date",
+]
 
-    return PROJECT_ROOT / "data"
+FACT_COLUMNS = [
+    "transaction_sk", "transaction_id", "account_sk", "customer_sk",
+    "transaction_date", "transaction_timestamp", "transaction_type",
+    "merchant_category", "merchant_subcategory", "amount", "currency",
+    "channel", "province", "dq_flag", "ingestion_timestamp",
+]
 
-
-def resolve_path(path_value):
-    path_value = str(path_value).replace("\\", "/")
-
-    if path_value.startswith("/data/"):
-        if Path("/data").exists():
-            return path_value
-
-        return str(PROJECT_ROOT / path_value.lstrip("/"))
-
-    if path_value.startswith("data/"):
-        relative_part = path_value.replace("data/", "", 1)
-        return str(get_data_root() / relative_part)
-
-    return str(PROJECT_ROOT / path_value)
-
-
-ALLOWED_DQ_FLAGS = [
+VALID_DQ_FLAGS = {
     "ORPHANED_ACCOUNT",
     "DUPLICATE_DEDUPED",
     "TYPE_MISMATCH",
     "DATE_FORMAT",
     "CURRENCY_VARIANT",
     "NULL_REQUIRED",
-]
-
-DQ_REPORT_MAPPING = {
-    "ORPHANED_ACCOUNT": ("orphaned_transactions", "QUARANTINED"),
-    "DUPLICATE_DEDUPED": ("duplicate_transactions", "DEDUPLICATED_KEEP_FIRST"),
-    "TYPE_MISMATCH": ("amount_type_mismatch", "CAST_TO_DECIMAL"),
-    "DATE_FORMAT": ("date_format_inconsistency", "NORMALISED_DATE"),
-    "CURRENCY_VARIANT": ("currency_variants", "NORMALISED_CURRENCY"),
-    "NULL_REQUIRED": ("null_account_id", "EXCLUDED_NULL_PK"),
 }
 
-EXCLUDED_ACTIONS = {
-    "QUARANTINED",
-    "EXCLUDED_CAST_FAILED",
-    "EXCLUDED_NULL_PK",
-}
+VALID_TRANSACTION_TYPES = {"DEBIT", "CREDIT", "FEE", "REVERSAL"}
+VALID_CHANNELS = {"POS", "APP", "ATM", "EFT", "USSD", "INTERNAL"}
 
 
-def load_config():
-    config_path = os.environ.get("PIPELINE_CONFIG", "config/pipeline_config.yaml")
+# ---------------------------------------------------------------------------
+# General helpers
+# ---------------------------------------------------------------------------
 
-    with open(config_path, "r", encoding="utf-8") as file:
-        return yaml.safe_load(file)
+def _timed(label, operation):
+    started = time.monotonic()
 
+    print(f"[GOLD] Starting {label}...", flush=True)
 
-# ==================================================
-# SPARK
-# ==================================================
+    result = operation()
 
-
-def create_spark_session(config=None):
-    builder = (
-        SparkSession.builder
-        .appName("Gold Provisioning")
-        .master("local[2]")
-        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
-        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
-        .config("spark.sql.parquet.compression.codec", "uncompressed")
-        .config("spark.driver.host", "127.0.0.1")
-        .config("spark.driver.bindAddress", "127.0.0.1")
-        .config("spark.local.hostname", "localhost")
-        .config("spark.driver.memory", "1g")
-        .config("spark.executor.memory", "1g")
-        .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.default.parallelism", "2")
-        .config("spark.ui.enabled", "false")
+    print(
+        f"[PERFORMANCE] Gold {label}: "
+        f"{time.monotonic() - started:.2f} seconds",
+        flush=True,
     )
 
-    return configure_spark_with_delta_pip(builder).getOrCreate()
+    return result
+
+def _resolved_path(value):
+    return Path(resolve_path(str(value)))
 
 
-# ==================================================
-# READ / WRITE HELPERS
-# ==================================================
+def _require_columns(df, names, table_name):
+    missing = [name for name in names if name not in df.columns]
+    if missing:
+        raise ValueError(
+            f"{table_name} is missing required Silver column(s): {missing}"
+        )
 
 
-def read_table(spark, path):
-    """Read Delta when available; fall back to Parquet for Silver outputs."""
-    try:
-        return spark.read.format("delta").load(str(path))
-    except Exception:
-        return spark.read.parquet(str(path))
+def _column(df, name, data_type="string", alias=None):
+    """Return a typed column, or a typed null for an optional absent field."""
+    if name not in df.columns:
+        return F.lit(None).cast(data_type)
+    reference = F.col(f"{alias}.{name}") if alias else F.col(name)
+    return reference.cast(data_type)
 
 
-def remove_existing_path(path):
-    path_obj = Path(path)
-    if path_obj.exists():
-        shutil.rmtree(path_obj)
+def _parse_date(expression):
+    """Parse supported date representations without inventing replacement dates."""
+    value = F.trim(expression.cast("string"))
+    digits = F.regexp_extract(value, r"^([0-9]+)$", 1)
 
-
-def write_delta(df, path, table_name):
-    print(f"Writing {table_name} to: {path}")
-
-    (
-        df.write
-        .format("delta")
-        .mode("overwrite")
-        .option("overwriteSchema", "true")
-        .option("compression", "uncompressed")
-        .save(str(path))
+    epoch_timestamp = (
+        F.when(
+            F.length(digits) == 10,
+            F.to_timestamp(F.from_unixtime(digits.cast("long"))),
+        )
+        .when(
+            F.length(digits) == 13,
+            F.to_timestamp(
+                F.from_unixtime(
+                    (digits.cast("long") / F.lit(1000)).cast("long")
+                )
+            ),
+        )
     )
 
-    print(f"{table_name} written successfully.")
+    return F.coalesce(
+        F.to_date(value, "yyyy-MM-dd"),
+        F.to_date(value, "dd/MM/yyyy"),
+        F.to_date(value, "yyyy/MM/dd"),
+        F.to_date(value, "dd-MM-yyyy"),
+        F.to_date(value, "MM/dd/yyyy"),
+        F.to_date(epoch_timestamp),
+    )
 
 
-# ==================================================
-# SMALL COLUMN HELPERS
-# ==================================================
+def _stable_surrogate_key(df, natural_key, surrogate_key):
+    """Create a deterministic, positive BIGINT from a SHA-256 natural-key hash.
 
-
-def safe_col(df, alias_name, column_name, data_type="string", default_value=None):
-    if column_name in df.columns:
-        return col(f"{alias_name}.{column_name}").cast(data_type)
-
-    return lit(default_value).cast(data_type)
-
-
-def safe_date_expr(column_expr):
+    The first 15 hexadecimal characters form a 60-bit integer, which safely
+    fits in a signed BIGINT. A uniqueness check follows every key generation.
+    This avoids a single-partition global row_number window on multi-million-row
+    transaction data while remaining stable for identical natural keys.
     """
-    Safely parse dates from Stage 1/2 formats:
-    - yyyy-MM-dd
-    - dd/MM/yyyy
-    - MM/dd/yyyy
-    - Unix epoch seconds/milliseconds as strings or numeric-looking values
-
-    Important:
-    Do NOT call to_date() directly on every numeric-looking value.
-    Very large numeric strings can be interpreted as invalid extreme dates and
-    trigger Spark long overflow during date/timestamp conversion.
-    """
-    value = trim(column_expr.cast("string"))
-    digits = regexp_extract(value, r"^([0-9]+)$", 1)
-
-    epoch_seconds = (
-        when((length(digits) == 10), to_timestamp(digits.cast("long")))
-        .when((length(digits) == 13), to_timestamp((digits.cast("long") / lit(1000)).cast("long")))
-        .otherwise(lit(None).cast("timestamp"))
+    _require_columns(df, [natural_key], "Surrogate-key input")
+    digest_prefix = F.substring(
+        F.sha2(F.col(natural_key).cast("string"), 256), 1, 15
     )
-
-    return (
-        when(value.rlike(r"^\d{4}-\d{2}-\d{2}$"), to_date(value, "yyyy-MM-dd"))
-        .when(value.rlike(r"^\d{2}/\d{2}/\d{4}$"), to_date(value, "dd/MM/yyyy"))
-        .when(length(digits).isin(10, 13), to_date(epoch_seconds))
-        .otherwise(lit(None).cast("date"))
+    return df.withColumn(
+        surrogate_key,
+        F.conv(digest_prefix, 16, 10).cast("long"),
     )
 
 
-def safe_date_col(df, alias_name, column_name):
-    if column_name in df.columns:
-        return safe_date_expr(col(f"{alias_name}.{column_name}"))
+def _assert_empty(df, message):
+    sample = df.limit(5).collect()
+    if sample:
+        raise ValueError(f"{message}. Example row(s): {sample}")
 
-    return lit(None).cast("date")
+
+def _assert_not_null(df, columns, table_name):
+    _require_columns(df, columns, table_name)
+
+    null_condition = None
+
+    for name in columns:
+        condition = F.col(name).isNull()
+        null_condition = (
+            condition
+            if null_condition is None
+            else null_condition | condition
+        )
+
+    _assert_empty(
+        df.where(null_condition),
+        f"{table_name} contains null values in required columns: "
+        f"{columns}",
+    )
+
+def _assert_unique(df, column, table_name):
+    _assert_empty(
+        df.groupBy(column)
+        .count()
+        .where(F.col("count") > 1),
+        f"{table_name}.{column} is not unique",
+    )
 
 
-def standardised_dq_flag(df, alias_name=None):
-    if "dq_flag" not in df.columns:
-        return lit(None).cast("string")
+def _assert_exact_columns(df, expected, table_name):
+    if df.columns != expected:
+        raise ValueError(
+            f"{table_name} schema/order mismatch.\n"
+            f"Expected: {expected}\n"
+            f"Actual:   {df.columns}"
+        )
 
-    if alias_name:
-        dq_column = col(f"{alias_name}.dq_flag")
+
+def _assert_allowed_values(df, column, allowed, table_name):
+    invalid = df.where(
+        F.col(column).isNotNull()
+        & ~F.upper(F.trim(F.col(column).cast("string"))).isin(sorted(allowed))
+    )
+    _assert_empty(
+        invalid.select(column),
+        f"{table_name}.{column} contains values outside {sorted(allowed)}",
+    )
+
+
+def _read_silver_delta(spark, path):
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Required Silver Delta table not found: {path}")
+    # Deliberately do not fall back to Parquet: a broken Delta table must fail
+    # visibly rather than being mistaken for a valid Silver output.
+    return spark.read.format("delta").load(str(path))
+
+
+def _assert_natural_key(df, key, table_name):
+    _assert_not_null(df, [key], table_name)
+    _assert_unique(df, key, table_name)
+
+
+# ---------------------------------------------------------------------------
+# Customer dimension
+# ---------------------------------------------------------------------------
+
+
+def build_dim_customers(customers, pipeline_run_date, bronze_customers=None):
+    _require_columns(
+        customers,
+        [
+            "customer_id", "gender", "province", "income_band", "segment",
+            "risk_score", "kyc_status",
+        ],
+        "Silver customers",
+    )
+    dob_column = next(
+        (name for name in ("dob", "date_of_birth") if name in customers.columns),
+        None,
+    )
+    if dob_column is None:
+        raise ValueError("Silver customers must contain dob or date_of_birth.")
+
+    _assert_natural_key(customers, "customer_id", "Silver customers")
+
+    dob = _parse_date(F.col(dob_column))
+    if bronze_customers is not None:
+        bronze_dob_column = next(
+            (name for name in ("dob", "date_of_birth")
+             if name in bronze_customers.columns),
+            None,
+        )
+        if bronze_dob_column is not None:
+            _require_columns(bronze_customers, [
+                             "customer_id"], "Bronze customers")
+            _assert_natural_key(
+                bronze_customers, "customer_id", "Bronze customers")
+            raw_dobs = bronze_customers.select(
+                F.col("customer_id").cast("string").alias(
+                    "_bronze_customer_id"),
+                F.col(bronze_dob_column).alias("_bronze_dob"),
+            )
+            staged_customers = customers.join(
+                raw_dobs,
+                customers.customer_id.cast(
+                    "string") == raw_dobs._bronze_customer_id,
+                "left",
+            ).drop("_bronze_customer_id")
+            dob = F.coalesce(dob, _parse_date(F.col("_bronze_dob")))
+        else:
+            staged_customers = customers
     else:
-        dq_column = col("dq_flag")
+        staged_customers = customers
 
-    flag = upper(dq_column.cast("string"))
-
-    return when(flag.isin(ALLOWED_DQ_FLAGS), flag).otherwise(lit(None).cast("string"))
-
-
-# ==================================================
-# GOLD TABLES
-# ==================================================
-
-
-def build_dim_customers(customers_df):
-    deduped = (
-        customers_df
-        .dropDuplicates(["customer_id"])
-        .where(col("customer_id").isNotNull())
+    age_years = F.floor(
+        F.datediff(F.lit(pipeline_run_date).cast(DateType()), dob)
+        / F.lit(365.25)
     )
 
-    dob_date = safe_date_expr(col("dob"))
+    staged = staged_customers.withColumn(
+        "_dob_date", dob).withColumn("_age", age_years)
+    staged = staged.withColumn(
+        "age_band",
+        F.when(F.col("_age").between(18, 25), F.lit("18-25"))
+        .when(F.col("_age").between(26, 35), F.lit("26-35"))
+        .when(F.col("_age").between(36, 45), F.lit("36-45"))
+        .when(F.col("_age").between(46, 55), F.lit("46-55"))
+        .when(F.col("_age").between(56, 64), F.lit("56-65"))
+        .when(F.col("_age") >= 65, F.lit("65+"))
+        .otherwise(F.lit(None).cast("string")),
+    )
 
-    age = floor(months_between(current_date(), dob_date) / lit(12))
+    result = _stable_surrogate_key(staged, "customer_id", "customer_sk").select(
+        F.col("customer_sk").cast("long").alias("customer_sk"),
+        F.col("customer_id").cast("string").alias("customer_id"),
+        F.upper(F.trim(F.col("gender").cast("string"))).alias("gender"),
+        F.upper(F.trim(F.col("province").cast("string"))).alias("province"),
+        F.col("income_band").cast("string").alias("income_band"),
+        F.col("segment").cast("string").alias("segment"),
+        F.col("risk_score").cast("int").alias("risk_score"),
+        F.upper(F.trim(F.col("kyc_status").cast("string"))).alias("kyc_status"),
+        F.col("age_band").cast("string").alias("age_band"),
+    )
 
-    base = (
-        deduped
-        .withColumn("_dob_date", dob_date)
-        .withColumn("_age", age)
-        .withColumn(
-            "age_band",
-            when(col("_age") >= 65, lit("65+"))
-            .when(col("_age") >= 56, lit("56-65"))
-            .when(col("_age") >= 46, lit("46-55"))
-            .when(col("_age") >= 36, lit("36-45"))
-            .when(col("_age") >= 26, lit("26-35"))
-            .when(col("_age") >= 18, lit("18-25"))
-            .otherwise(lit(None).cast("string"))
+    _assert_exact_columns(result, CUSTOMER_COLUMNS, "dim_customers")
+    _assert_not_null(result, CUSTOMER_COLUMNS, "dim_customers")
+    _assert_unique(result, "customer_id", "dim_customers")
+    _assert_unique(result, "customer_sk", "dim_customers")
+    _assert_allowed_values(
+        result, "gender", {"M", "F", "NB", "UNKNOWN"}, "dim_customers"
+    )
+    _assert_allowed_values(
+        result, "kyc_status", {"VERIFIED", "PENDING", "FAILED"},
+        "dim_customers",
+    )
+    _assert_empty(
+        result.where(~F.col("risk_score").between(1, 10)),
+        "dim_customers.risk_score must be between 1 and 10",
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Account dimension
+# ---------------------------------------------------------------------------
+
+
+def build_dim_accounts(accounts, dim_customers, bronze_accounts=None):
+    _require_columns(
+        accounts,
+        [
+            "account_id", "account_type", "account_status", "open_date",
+            "product_tier", "digital_channel", "current_balance",
+        ],
+        "Silver accounts",
+    )
+    customer_reference = next(
+        (name for name in ("customer_ref", "customer_id") if name in accounts.columns),
+        None,
+    )
+    if customer_reference is None:
+        raise ValueError(
+            "Silver accounts must contain customer_ref or customer_id.")
+
+    _assert_natural_key(accounts, "account_id", "Silver accounts")
+
+    staged = accounts.withColumn(
+        "customer_id", F.col(customer_reference).cast("string")
+    )
+    _assert_not_null(
+        staged, ["account_id", "customer_id"], "Silver accounts"
+    )
+
+    missing_customers = staged.select("customer_id").join(
+        dim_customers.select("customer_id"), "customer_id", "left_anti"
+    )
+    _assert_empty(
+        missing_customers,
+        "Silver accounts contain customer references absent from dim_customers",
+    )
+
+    open_date = _parse_date(F.col("open_date"))
+    if bronze_accounts is not None and "open_date" in bronze_accounts.columns:
+        # Silver is authoritative for accepted account rows. If its date parser
+        # yielded null, recover the original value from the matching Bronze row
+        # and parse it with the same explicit format list. Never fabricate dates.
+        _require_columns(bronze_accounts, ["account_id"], "Bronze accounts")
+        raw_accounts = bronze_accounts.select(
+            F.col("account_id").cast("string").alias("_bronze_account_id"),
+            F.col("open_date").alias("_bronze_open_date"),
         )
-    )
-
-    return (
-        base
-        .withColumn("customer_sk", monotonically_increasing_id().cast("long"))
-        .select(
-            col("customer_sk"),
-            col("customer_id").cast("string"),
-            col("gender").cast("string"),
-            col("province").cast("string"),
-            col("income_band").cast("string"),
-            col("segment").cast("string"),
-            col("risk_score").cast("int"),
-            col("kyc_status").cast("string"),
-            col("age_band").cast("string"),
+        raw_open_dates = raw_accounts.groupBy("_bronze_account_id").agg(
+            F.first("_bronze_open_date", ignorenulls=True).alias(
+                "_bronze_open_date")
         )
-    )
-
-
-def build_dim_accounts(accounts_df, dim_customers):
-    customer_ref_col = "customer_ref" if "customer_ref" in accounts_df.columns else "customer_id"
-
-    accounts_base = (
-        accounts_df
-        .dropDuplicates(["account_id"])
-        .where(col("account_id").isNotNull())
-        .withColumn("customer_id", col(customer_ref_col).cast("string"))
-        .where(col("customer_id").isNotNull())
-        .alias("a")
-    )
-
-    valid_customers = (
-        dim_customers
-        .select("customer_id")
-        .dropDuplicates()
-        .alias("c")
-    )
-
-    joined = accounts_base.join(
-        valid_customers,
-        col("a.customer_id") == col("c.customer_id"),
-        "inner",
-    )
-
-    return (
-        joined
-        .withColumn("account_sk", monotonically_increasing_id().cast("long"))
-        .select(
-            col("account_sk"),
-            col("a.account_id").cast("string").alias("account_id"),
-            col("a.customer_id").cast("string").alias("customer_id"),
-            safe_col(accounts_df, "a", "account_type", "string").alias("account_type"),
-            safe_col(accounts_df, "a", "account_status", "string").alias("account_status"),
-            safe_date_col(accounts_df, "a", "open_date").alias("open_date"),
-            safe_col(accounts_df, "a", "product_tier", "string").alias("product_tier"),
-            safe_col(accounts_df, "a", "digital_channel", "string").alias("digital_channel"),
-            safe_col(accounts_df, "a", "credit_limit", "decimal(18,2)").alias("credit_limit"),
-            safe_col(accounts_df, "a", "current_balance", "decimal(18,2)").alias("current_balance"),
-            safe_date_col(accounts_df, "a", "last_activity_date").alias("last_activity_date"),
+        staged = staged.join(
+            raw_open_dates,
+            staged.account_id.cast(
+                "string") == raw_open_dates._bronze_account_id,
+            "left",
+        ).drop("_bronze_account_id")
+        open_date = F.coalesce(
+            open_date,
+            _parse_date(F.col("_bronze_open_date")),
         )
+
+    last_activity_date = (
+        _parse_date(F.col("last_activity_date"))
+        if "last_activity_date" in staged.columns
+        else F.lit(None).cast("date")
+    )
+
+    result = _stable_surrogate_key(staged, "account_id", "account_sk").select(
+        F.col("account_sk").cast("long").alias("account_sk"),
+        F.col("account_id").cast("string").alias("account_id"),
+        F.col("customer_id").cast("string").alias("customer_id"),
+        F.upper(F.trim(F.col("account_type").cast("string"))
+                ).alias("account_type"),
+        F.upper(F.trim(F.col("account_status").cast("string"))
+                ).alias("account_status"),
+        open_date.cast("date").alias("open_date"),
+        F.upper(F.trim(F.col("product_tier").cast("string"))
+                ).alias("product_tier"),
+        F.col("digital_channel").cast("string").alias("digital_channel"),
+        _column(staged, "credit_limit", "decimal(18,2)").alias("credit_limit"),
+        F.col("current_balance").cast(
+            "decimal(18,2)").alias("current_balance"),
+        last_activity_date.cast("date").alias("last_activity_date"),
+    )
+
+    _assert_exact_columns(result, ACCOUNT_COLUMNS, "dim_accounts")
+    _assert_not_null(
+        result,
+        [
+            "account_sk", "account_id", "customer_id", "account_type",
+            "account_status", "open_date", "product_tier", "digital_channel",
+            "current_balance",
+        ],
+        "dim_accounts",
+    )
+    _assert_unique(result, "account_id", "dim_accounts")
+    _assert_unique(result, "account_sk", "dim_accounts")
+    _assert_allowed_values(
+        result, "account_type", {"SAVINGS", "TRANSACTIONAL", "CREDIT"},
+        "dim_accounts",
+    )
+    _assert_allowed_values(
+        result, "account_status", {"ACTIVE", "DORMANT", "CLOSED", "SUSPENDED"},
+        "dim_accounts",
+    )
+    _assert_allowed_values(
+        result, "product_tier", {"BASIC", "STANDARD", "PREMIUM"},
+        "dim_accounts",
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Transaction fact
+# ---------------------------------------------------------------------------
+
+
+def _transaction_timestamp(date_expression, time_expression):
+    date_text = F.date_format(date_expression, "yyyy-MM-dd")
+    time_text = F.trim(time_expression.cast("string"))
+
+    # Normalise single-digit hours, e.g. 9:05 -> 09:05.
+    time_text = F.when(
+        time_text.rlike(r"^\d:\d{2}(:\d{2})?$"),
+        F.concat(F.lit("0"), time_text),
+    ).otherwise(time_text)
+
+    combined = F.concat_ws(" ", date_text, time_text)
+
+    return F.coalesce(
+        F.try_to_timestamp(
+            combined, F.lit("yyyy-MM-dd HH:mm:ss")
+        ),
+        F.try_to_timestamp(
+            combined, F.lit("yyyy-MM-dd HH:mm")
+        ),
     )
 
 
-def build_fact_transactions(transactions_df, dim_accounts, dim_customers):
-    transactions_base = (
-        transactions_df
-        .dropDuplicates(["transaction_id"])
-        .where(col("transaction_id").isNotNull())
-        .alias("t")
+def _transaction_province(source):
+    if "location" in source.columns:
+        location_type = source.schema["location"].dataType
+        if isinstance(location_type, StructType) and "province" in location_type.fieldNames():
+            return F.upper(F.trim(F.col("t.location.province").cast("string")))
+    if "province" in source.columns:
+        return F.upper(F.trim(F.col("t.province").cast("string")))
+    return F.lit(None).cast("string")
+
+
+def build_fact_transactions(transactions, dim_accounts, dim_customers):
+    _require_columns(
+        transactions,
+        [
+            "transaction_id", "account_id", "transaction_date",
+            "transaction_time", "transaction_type", "amount", "channel",
+            "ingestion_timestamp",
+        ],
+        "Silver transactions",
+    )
+    _timed(
+        "fact input natural-key validation",
+        lambda: _assert_natural_key(
+            transactions, "transaction_id", "Silver transactions"
+        ),
     )
 
-    accounts_lookup = (
-        dim_accounts
-        .select("account_sk", "account_id", "customer_id")
-        .alias("a")
-    )
-
-    customers_lookup = (
-        dim_customers
-        .select("customer_sk", "customer_id")
-        .alias("c")
-    )
+    accounts_lookup = dim_accounts.select(
+        "account_id", "account_sk", "customer_id"
+    ).alias("a")
+    customers_lookup = dim_customers.select(
+        "customer_id", "customer_sk", "province"
+    ).alias("c")
 
     joined = (
-        transactions_base
-        .join(accounts_lookup, col("t.account_id") == col("a.account_id"), "inner")
-        .join(customers_lookup, col("a.customer_id") == col("c.customer_id"), "inner")
+        transactions.alias("t")
+        .join(
+            accounts_lookup,
+            F.col("t.account_id") == F.col("a.account_id"),
+            "left",
+        )
+        .join(
+            customers_lookup,
+            F.col("a.customer_id") == F.col("c.customer_id"),
+            "left",
+        )
     )
 
-    transaction_date = safe_date_expr(col("t.transaction_date"))
+    tx_date = _parse_date(F.col("t.transaction_date"))
+    tx_timestamp = _transaction_timestamp(
+        tx_date,
+        F.col("t.transaction_time"),
+    )
+    tx_province = _transaction_province(transactions)
+    dq_flag = _column(transactions, "dq_flag", alias="t")
 
-    if "transaction_time" in transactions_df.columns:
-        transaction_timestamp = to_timestamp(
-            concat_ws(
-                " ",
-                date_format(transaction_date, "yyyy-MM-dd"),
-                col("t.transaction_time").cast("string"),
-            ),
-            "yyyy-MM-dd HH:mm:ss",
+    missing_account_condition = F.col("a.account_sk").isNull()
+
+    missing_customer_condition = F.col("c.customer_sk").isNull()
+
+    province_mismatch_condition = (
+        tx_province.isNotNull()
+        & F.col("c.province").isNotNull()
+        & (
+            tx_province
+            != F.upper(F.trim(F.col("c.province")))
         )
-    else:
-        transaction_timestamp = to_timestamp(transaction_date.cast("string"), "yyyy-MM-dd")
+    )
 
-    if "merchant_subcategory" in transactions_df.columns:
-        merchant_subcategory = col("t.merchant_subcategory").cast("string")
-    else:
-        merchant_subcategory = lit(None).cast("string")
+    invalid_dq_flag_condition = (
+        dq_flag.isNotNull()
+        & ~F.upper(F.trim(dq_flag)).isin(
+            sorted(VALID_DQ_FLAGS)
+        )
+    )
 
-    if "location" in transactions_df.columns:
-        province = col("t.location.province").cast("string")
-    elif "province" in transactions_df.columns:
-        province = col("t.province").cast("string")
-    else:
-        province = lit(None).cast("string")
+    validation_counts = _timed(
+        "fact joined-reference validation",
+        lambda: (
+            joined.agg(
+                F.count(
+                    F.when(missing_account_condition, 1)
+                ).alias("missing_accounts"),
 
-    base = joined.select(
-        col("t.transaction_id").cast("string").alias("transaction_id"),
-        col("a.account_sk").cast("long").alias("account_sk"),
-        col("c.customer_sk").cast("long").alias("customer_sk"),
-        transaction_date.alias("transaction_date"),
-        transaction_timestamp.alias("transaction_timestamp"),
-        upper(col("t.transaction_type").cast("string")).alias("transaction_type"),
-        safe_col(transactions_df, "t", "merchant_category", "string").alias("merchant_category"),
+                F.count(
+                    F.when(missing_customer_condition, 1)
+                ).alias("missing_customers"),
+
+                F.count(
+                    F.when(province_mismatch_condition, 1)
+                ).alias("province_mismatches"),
+
+                F.count(
+                    F.when(invalid_dq_flag_condition, 1)
+                ).alias("invalid_dq_flags"),
+            )
+            .first()
+            .asDict()
+        ),
+    )
+
+    validation_errors = {
+        "missing_accounts": (
+            "Silver transactions reference accounts absent from dim_accounts"
+        ),
+        "missing_customers": (
+            "Silver transactions reference customers absent from dim_customers"
+        ),
+        "province_mismatches": (
+            "Transaction location province differs from the linked customer's province"
+        ),
+        "invalid_dq_flags": (
+            "Silver transactions contain an unrecognised dq_flag"
+        ),
+    }
+
+    for check_name, error_message in validation_errors.items():
+        error_count = validation_counts[check_name]
+
+        if error_count:
+            raise ValueError(
+                f"{error_message}. "
+                f"Found {error_count:,} affected rows."
+            )
+
+    merchant_subcategory = (
+        F.col("t.merchant_subcategory").cast("string")
+        if "merchant_subcategory" in transactions.columns
+        else F.lit(None).cast("string")
+    )
+
+    result = joined.select(
+        F.col("t.transaction_id").cast("string").alias("transaction_id"),
+        F.col("a.account_sk").cast("long").alias("account_sk"),
+        F.col("c.customer_sk").cast("long").alias("customer_sk"),
+        tx_date.cast("date").alias("transaction_date"),
+        tx_timestamp.cast("timestamp").alias("transaction_timestamp"),
+        F.upper(F.trim(F.col("t.transaction_type").cast("string"))
+                ).alias("transaction_type"),
+        _column(transactions, "merchant_category",
+                alias="t").alias("merchant_category"),
         merchant_subcategory.alias("merchant_subcategory"),
-        safe_col(transactions_df, "t", "amount", "decimal(18,2)").alias("amount"),
-        lit("ZAR").cast("string").alias("currency"),
-        upper(safe_col(transactions_df, "t", "channel", "string")).alias("channel"),
-        province.alias("province"),
-        standardised_dq_flag(transactions_df, "t").alias("dq_flag"),
-        col("t.ingestion_timestamp").cast("timestamp").alias("ingestion_timestamp"),
+        F.col("t.amount").cast("decimal(18,2)").alias("amount"),
+        F.lit("ZAR").cast("string").alias("currency"),
+        F.upper(F.trim(F.col("t.channel").cast("string"))).alias("channel"),
+        tx_province.alias("province"),
+        F.upper(F.trim(dq_flag)).alias("dq_flag"),
+        F.col("t.ingestion_timestamp").cast(
+            "timestamp").alias("ingestion_timestamp"),
     )
 
-    return (
-        base
-        .withColumn("transaction_sk", monotonically_increasing_id().cast("long"))
-        .select(
-            col("transaction_sk"),
-            col("transaction_id"),
-            col("account_sk"),
-            col("customer_sk"),
-            col("transaction_date"),
-            col("transaction_timestamp"),
-            col("transaction_type"),
-            col("merchant_category"),
-            col("merchant_subcategory"),
-            col("amount"),
-            col("currency"),
-            col("channel"),
-            col("province"),
-            col("dq_flag"),
-            col("ingestion_timestamp"),
-        )
+    result = _stable_surrogate_key(
+        result, "transaction_id", "transaction_sk"
+    ).select(*FACT_COLUMNS)
+
+    _assert_exact_columns(result, FACT_COLUMNS, "fact_transactions")
+    result = result.persist(StorageLevel.DISK_ONLY)
+
+    _timed(
+        "fact output required-field validation",
+        lambda: _assert_not_null(
+            result,
+            [
+                "transaction_sk", "transaction_id", "account_sk", "customer_sk",
+                "transaction_date", "transaction_timestamp", "transaction_type",
+                "amount", "currency", "channel", "ingestion_timestamp",
+            ],
+            "fact_transactions",
+        ),
     )
 
-
-# ==================================================
-# DQ REPORT
-# ==================================================
-
-
-def utc_timestamp():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def safe_count_csv(spark, path, fallback_count=0):
-    path_obj = Path(path)
-    if not path_obj.exists():
-        return int(fallback_count)
-
-    return spark.read.option("header", True).csv(str(path_obj)).count()
-
-
-def safe_count_json(spark, path, fallback_count=0):
-    path_obj = Path(path)
-    if not path_obj.exists():
-        return int(fallback_count)
-
-    return spark.read.json(str(path_obj)).count()
-
-
-def get_input_counts(spark, config, accounts_df, customers_df, transactions_df):
-    input_config = config.get("input", {}) if isinstance(config.get("input", {}), dict) else {}
-
-    accounts_path = input_config.get("accounts_path", "data/input/accounts.csv")
-    customers_path = input_config.get("customers_path", "data/input/customers.csv")
-    transactions_path = input_config.get("transactions_path", "data/input/transactions.jsonl")
-
-    accounts_count = safe_count_csv(
-        spark,
-        resolve_path(accounts_path),
-        accounts_df.count(),
+    _timed(
+        "fact output transaction-id uniqueness",
+        lambda: _assert_unique(result, "transaction_id", "fact_transactions"),
     )
 
-    customers_count = safe_count_csv(
-        spark,
-        resolve_path(customers_path),
-        customers_df.count(),
+    _timed(
+        "fact output surrogate-key uniqueness",
+        lambda: _assert_unique(result, "transaction_sk", "fact_transactions"),
     )
 
-    transactions_count = safe_count_json(
-        spark,
-        resolve_path(transactions_path),
-        transactions_df.count(),
+    _timed(
+        "fact output transaction-type validation",
+        lambda: _assert_allowed_values(
+            result, "transaction_type", VALID_TRANSACTION_TYPES, "fact_transactions"
+        ),
     )
 
-    return {
-        "accounts_raw": accounts_count,
-        "transactions_raw": transactions_count,
-        "customers_raw": customers_count,
-    }
-
-
-def build_dq_issues(transactions_df, source_record_counts):
-    if "dq_flag" not in transactions_df.columns:
-        return []
-
-    flagged = (
-        transactions_df
-        .withColumn("_dq_flag", standardised_dq_flag(transactions_df))
-        .where(col("_dq_flag").isNotNull())
-        .groupBy("_dq_flag")
-        .count()
-        .collect()
+    _timed(
+        "fact output channel validation",
+        lambda: _assert_allowed_values(
+            result, "channel", VALID_CHANNELS, "fact_transactions"
+        ),
     )
 
-    issues = []
-    transactions_raw = source_record_counts.get("transactions_raw", 0) or 1
-    accounts_raw = source_record_counts.get("accounts_raw", 0) or 1
+    _timed(
+        "fact output currency validation",
+        lambda: _assert_empty(
+            result.where(F.col("currency") != "ZAR"),
+            "fact_transactions contains a currency other than ZAR",
+        ),
+    )
+    return result
 
-    for row in flagged:
-        dq_flag = row["_dq_flag"]
-        records_affected = int(row["count"])
-        issue_type, handling_action = DQ_REPORT_MAPPING.get(
-            dq_flag,
-            (dq_flag.lower(), "UNKNOWN"),
+
+# ---------------------------------------------------------------------------
+# DQ report update and Delta publication
+# ---------------------------------------------------------------------------
+
+
+def _update_existing_dq_report(report_path, gold_counts):
+    """Preserve Silver DQ metrics and update Gold record counts."""
+
+    if not report_path.exists():
+        raise FileNotFoundError(
+            f"Silver DQ report not found: {report_path}. "
+            "Run/validate Silver before Gold; Gold will not create a replacement "
+            "that discards the Silver issue metrics."
         )
 
-        denominator = accounts_raw if issue_type == "null_account_id" else transactions_raw
-        percentage = round((records_affected / denominator) * 100, 2)
+    with report_path.open("r", encoding="utf-8") as handle:
+        report = json.load(handle)
 
-        if handling_action in EXCLUDED_ACTIONS:
-            records_in_output = 0
-        else:
-            records_in_output = records_affected
-
-        issues.append(
-            {
-                "issue_type": issue_type,
-                "records_affected": records_affected,
-                "percentage_of_total": percentage,
-                "handling_action": handling_action,
-                "records_in_output": records_in_output,
-            }
+    if not isinstance(report, dict):
+        raise ValueError(
+            f"DQ report must contain a JSON object: {report_path}"
         )
 
-    return issues
+    report["gold_layer_record_counts"] = gold_counts
 
+    temporary_path = report_path.with_suffix(
+        report_path.suffix + ".tmp"
+    )
 
-def write_dq_report(
-    output_path,
-    run_timestamp,
-    stage,
-    source_record_counts,
-    dq_issues,
-    gold_layer_record_counts,
-    execution_duration_seconds,
-):
-    report = {
-        "$schema": "nedbank-de-challenge/dq-report/v1",
-        "run_timestamp": run_timestamp,
-        "stage": str(stage),
-        "source_record_counts": source_record_counts,
-        "dq_issues": dq_issues,
-        "gold_layer_record_counts": gold_layer_record_counts,
-        "execution_duration_seconds": int(execution_duration_seconds),
-    }
+    with temporary_path.open("w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=4)
+        handle.write("\n")
 
-    output_file = Path(output_path)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path.replace(report_path)
 
-    with open(output_file, "w", encoding="utf-8") as file:
-        json.dump(report, file, indent=4)
+    print(
+        f"Updated Gold record counts in DQ report: {report_path}",
+        flush=True,
+    )
 
-    print(f"DQ report written to: {output_file}")
-
-
-# ==================================================
-# MAIN
-# ==================================================
+def _write_delta(df, path, table_name):
+    print(f"Writing {table_name} -> {path}")
+    (
+        df.write.format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .option("compression", "snappy")
+        .save(str(path))
+    )
+    print(f"Published {table_name}.")
 
 
 def run_provisioning():
-    pipeline_start_time = time.time()
-    run_timestamp = utc_timestamp()
+    started = time.monotonic()
+    pipeline_run_date = datetime.now(timezone.utc).date().isoformat()
 
-    print("Starting Gold provisioning")
+    print("=" * 68)
+    print("STARTING GOLD PROVISIONING")
+    print("=" * 68)
 
-    config = load_config()
-    spark = create_spark_session(config)
+    config = load_pipeline_config()
+    spark = create_spark_session()
+    fact_transactions = None
 
-    silver_base = resolve_path(config["output"]["silver_path"])
-    gold_base = resolve_path(config["output"]["gold_path"])
-    dq_report_path = resolve_path(config["output"]["dq_report_path"])
-    stage = os.environ.get("PIPELINE_STAGE", str(config.get("stage", "2")))
+    try:
+        output_config = config["output"]
+        silver_path = _resolved_path(output_config["silver_path"])
+        bronze_path = _resolved_path(output_config["bronze_path"])
+        gold_path = _resolved_path(output_config["gold_path"])
+        report_path = _resolved_path(output_config["dq_report_path"])
+        if not report_path.is_file():
+            raise FileNotFoundError(
+                f"Silver DQ report not found: {report_path}. "
+                "Run/validate Silver before Gold."
+            )
 
-    accounts = read_table(spark, f"{silver_base}/accounts")
-    customers = read_table(spark, f"{silver_base}/customers")
-    transactions = read_table(spark, f"{silver_base}/transactions")
+        accounts = _read_silver_delta(spark, silver_path / "accounts")
+        bronze_accounts = _read_silver_delta(spark, bronze_path / "accounts")
+        customers = _read_silver_delta(spark, silver_path / "customers")
+        bronze_customers = _read_silver_delta(spark, bronze_path / "customers")
+        transactions = _read_silver_delta(spark, silver_path / "transactions")
 
-    dim_customers = build_dim_customers(customers)
-    dim_accounts = build_dim_accounts(accounts, dim_customers)
-    fact_transactions = build_fact_transactions(transactions, dim_accounts, dim_customers)
+        silver_counts = {}
 
-    write_delta(dim_accounts, f"{gold_base}/dim_accounts", "dim_accounts")
-    write_delta(dim_customers, f"{gold_base}/dim_customers", "dim_customers")
-    write_delta(fact_transactions, f"{gold_base}/fact_transactions", "fact_transactions")
+        for table_name, dataframe in [
+            ("accounts", accounts),
+            ("customers", customers),
+            ("transactions", transactions),
+        ]:
+            count_started = time.monotonic()
 
-    source_record_counts = get_input_counts(
-        spark,
-        config,
-        accounts,
-        customers,
-        transactions,
-    )
+            print(
+                f"Starting Silver {table_name} count...",
+                flush=True,
+            )
 
-    gold_layer_record_counts = {
-        "fact_transactions": fact_transactions.count(),
-        "dim_accounts": dim_accounts.count(),
-        "dim_customers": dim_customers.count(),
-    }
+            silver_counts[table_name] = int(dataframe.count())
 
-    dq_issues = build_dq_issues(transactions, source_record_counts)
+            count_duration = time.monotonic() - count_started
 
-    write_dq_report(
-        dq_report_path,
-        run_timestamp,
-        stage,
-        source_record_counts,
-        dq_issues,
-        gold_layer_record_counts,
-        time.time() - pipeline_start_time,
-    )
+            print(
+                f"[PERFORMANCE] Silver {table_name} count: "
+                f"{count_duration:.2f} seconds",
+                flush=True,
+            )
+        print(
+            "Validated Silver inputs: "
+            f"accounts={silver_counts['accounts']:,}; "
+            f"customers={silver_counts['customers']:,}; "
+            f"transactions={silver_counts['transactions']:,}"
+        )
 
-    spark.stop()
+        # Build and validate every table before publishing any Gold output.
+        dim_customers = _timed(
+            "build dim_customers",
+            lambda: build_dim_customers(
+                customers,
+                pipeline_run_date,
+                bronze_customers=bronze_customers,
+            ),
+        )
 
-    print("Gold provisioning complete")
+        dim_accounts = _timed(
+            "build dim_accounts",
+            lambda: build_dim_accounts(
+                accounts,
+                dim_customers,
+                bronze_accounts=bronze_accounts,
+            ),
+        )
+
+        fact_transactions = _timed(
+            "build fact_transactions",
+            lambda: build_fact_transactions(
+                transactions,
+                dim_accounts,
+                dim_customers,
+            ),
+        )
+
+        _timed(
+            "validate fact account references",
+            lambda: _assert_empty(
+                fact_transactions.join(
+                    dim_accounts.select("account_sk"),
+                    "account_sk",
+                    "left_anti",
+                ),
+                "fact_transactions contains account_sk values absent from dim_accounts",
+            ),
+        )
+
+        _timed(
+            "validate fact customer references",
+            lambda: _assert_empty(
+                fact_transactions.join(
+                    dim_customers.select("customer_sk"),
+                    "customer_sk",
+                    "left_anti",
+                ),
+                "fact_transactions contains customer_sk values absent from dim_customers",
+            ),
+        )
+
+        _timed(
+            "validate account customer references",
+            lambda: _assert_empty(
+                dim_accounts.join(
+                    dim_customers.select("customer_id"),
+                    "customer_id",
+                    "left_anti",
+                ),
+                "dim_accounts contains customer_id values absent from dim_customers",
+            ),
+        )
+        gold_counts = {
+            "dim_customers": _timed(
+                "count dim_customers",
+                lambda: int(dim_customers.count()),
+            ),
+            "dim_accounts": _timed(
+                "count dim_accounts",
+                lambda: int(dim_accounts.count()),
+            ),
+            "fact_transactions": _timed(
+                "count fact_transactions",
+                lambda: int(fact_transactions.count()),
+            ),
+        }
+
+        # The Gold row counts must reconcile to the accepted Silver records.
+        expected_counts = {
+            "dim_customers": silver_counts["customers"],
+            "dim_accounts": silver_counts["accounts"],
+            "fact_transactions": silver_counts["transactions"],
+        }
+        if gold_counts != expected_counts:
+            raise ValueError(
+                "Gold/Silver record-count reconciliation failed. "
+                f"Expected {expected_counts}; got {gold_counts}."
+            )
+
+        gold_path.mkdir(parents=True, exist_ok=True)
+
+        _timed(
+            "write dim_customers",
+            lambda: _write_delta(
+                dim_customers,
+                gold_path / "dim_customers",
+                "dim_customers",
+            ),
+        )
+
+        _timed(
+            "write dim_accounts",
+            lambda: _write_delta(
+                dim_accounts,
+                gold_path / "dim_accounts",
+                "dim_accounts",
+            ),
+        )
+
+        _timed(
+            "write fact_transactions",
+            lambda: _write_delta(
+                fact_transactions,
+                gold_path / "fact_transactions",
+                "fact_transactions",
+            ),
+        )
+
+        duration = int(time.monotonic() - started)
+        _update_existing_dq_report(
+            report_path,
+            gold_counts,
+        )
+
+        print("=" * 68)
+        print("GOLD PROVISIONING COMPLETED")
+        print(f"Gold record counts: {gold_counts}")
+        print(f"Execution time: {duration} seconds")
+        print("=" * 68)
+
+    finally:
+        if fact_transactions is not None:
+            fact_transactions.unpersist(blocking=True)
+
+        spark.stop()
 
 
 if __name__ == "__main__":

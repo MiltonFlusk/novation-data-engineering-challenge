@@ -1,99 +1,61 @@
-from importlib.resources import path
-import os
+"""Bronze ingestion for the Nedbank Data Engineering Challenge."""
+
 from pathlib import Path
 
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import current_timestamp, lit
+from pyspark.sql import DataFrame
+from pyspark.sql.functions import col, current_timestamp, from_json, lit
+
+from pipeline.config_loader import (
+    load_pipeline_config,
+    resolve_path,
+)
+from pipeline.spark_session import create_spark_session
 
 
-# ==================================================
-# PART 1: PROJECT PATHS
-# ==================================================
+def validate_inputs(config: dict) -> dict[str, Path]:
+    """Validate all required source files before starting ingestion."""
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+    input_config = config["input"]
 
+    input_files = {
+        "accounts": resolve_path(input_config["accounts_path"]),
+        "customers": resolve_path(input_config["customers_path"]),
+        "transactions": resolve_path(input_config["transactions_path"]),
+    }
 
-def get_data_root():
-    docker_data_root = Path("/data")
+    print("\n=== INPUT VALIDATION ===")
 
-    if docker_data_root.exists():
-        return docker_data_root
+    for dataset, path in input_files.items():
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Required input file for {dataset} was not found: {path}"
+            )
 
-    return PROJECT_ROOT / "data"
+        print(f"{dataset}: {path} [FOUND]")
 
+    print("Input validation successful.\n")
 
-DATA_ROOT = get_data_root()
-INPUT_DIR = DATA_ROOT / "input"
-OUTPUT_DIR = DATA_ROOT / "output" / "bronze"
-
-ACCOUNTS_FILE = INPUT_DIR / "accounts.csv"
-CUSTOMERS_FILE = INPUT_DIR / "customers.csv"
-TRANSACTIONS_FILE = INPUT_DIR / "transactions.jsonl"
-
-# ==================================================
-# PART 2: ENVIRONMENT CHECKS
-# ==================================================
+    return input_files
 
 
-def check_environment():
-    print("\n=== ENVIRONMENT CHECK ===")
+def add_metadata(
+    df: DataFrame,
+    source_file: str,
+) -> DataFrame:
+    """Add ingestion metadata without modifying source columns."""
 
-    print("PROJECT_ROOT:", PROJECT_ROOT)
-    print("INPUT_DIR:", INPUT_DIR)
-    print("OUTPUT_DIR:", OUTPUT_DIR)
+    reserved_columns = {
+        "ingestion_timestamp",
+        "source_file",
+    }
 
-    print("\nFiles:")
-    print("accounts.csv:", ACCOUNTS_FILE.exists(), ACCOUNTS_FILE)
-    print("customers.csv:", CUSTOMERS_FILE.exists(), CUSTOMERS_FILE)
-    print("transactions.jsonl:", TRANSACTIONS_FILE.exists(), TRANSACTIONS_FILE)
+    conflicts = reserved_columns.intersection(df.columns)
 
-    print("\nEnvironment variables:")
-    print("JAVA_HOME:", os.environ.get("JAVA_HOME"))
-    print("HADOOP_HOME:", os.environ.get("HADOOP_HOME"))
-    print("SPARK_HOME:", os.environ.get("SPARK_HOME"))
+    if conflicts:
+        raise ValueError(
+            f"Source contains reserved metadata columns: {sorted(conflicts)}"
+        )
 
-    java_home = os.environ.get("JAVA_HOME")
-    hadoop_home = os.environ.get("HADOOP_HOME")
-    spark_home = os.environ.get("SPARK_HOME")
-
-    if java_home:
-        print("java.exe exists:", Path(java_home, "bin", "java.exe").exists())
-
-    if hadoop_home:
-        print("winutils.exe exists:", Path(
-            hadoop_home, "bin", "winutils.exe").exists())
-
-    if spark_home:
-        print("spark-submit.cmd exists:",
-              Path(spark_home, "bin", "spark-submit.cmd").exists())
-
-    print("=== ENVIRONMENT CHECK COMPLETE ===\n")
-
-
-# ==================================================
-# PART 3: CREATE SPARK SESSION
-# ==================================================
-
-def create_spark_session():
-    return (
-        SparkSession.builder
-        .appName("Bronze Ingestion")
-        .master("local[2]")
-        .config("spark.sql.parquet.compression.codec", "uncompressed")
-        .config("spark.driver.host", "127.0.0.1")
-        .config("spark.driver.bindAddress", "127.0.0.1")
-        .config("spark.local.hostname", "localhost")
-        .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.ui.enabled", "false")
-        .getOrCreate()
-    )
-
-# ==================================================
-# PART 4: HELPER FUNCTIONS
-# ==================================================
-
-
-def add_metadata(df, source_file):
     return (
         df
         .withColumn("ingestion_timestamp", current_timestamp())
@@ -101,76 +63,144 @@ def add_metadata(df, source_file):
     )
 
 
-def write_bronze(df, output_path, table_name):
-    print(f"Writing {table_name} to: {output_path}")
+def read_source(
+    spark,
+    dataset: str,
+    source_path: Path,
+) -> DataFrame:
+    """Read a source dataset using its appropriate format."""
 
-    df.write \
-        .mode("overwrite") \
-        .option("compression", "uncompressed") \
-        .parquet(str(output_path))
+    print(f"\nReading {dataset}: {source_path}")
 
-    print(f"{table_name} written successfully.\n")
+    if dataset in {"accounts", "customers"}:
+        df = (
+            spark.read
+            .format("csv")
+            .option("header", "true")
+            .option("inferSchema", "false")
+            .option("mode", "FAILFAST")
+            .load(str(source_path))
+        )
 
-# ==================================================
-# PART 5: INGEST DATASETS
-# ==================================================
+    elif dataset == "transactions":
+        # Infer the source schema while retaining the original JSON structure.
+        transaction_schema = (
+            spark.read
+            .format("json")
+            .option("mode", "FAILFAST")
+            .load(str(source_path))
+            .schema
+        )
+
+        # Read the original JSON lines so the amount's JSON type is preserved.
+        raw_transactions = spark.read.text(str(source_path))
+
+        df = (
+            raw_transactions
+            .select(
+                from_json(
+                    col("value"),
+                    transaction_schema,
+                    {"mode": "FAILFAST"},
+                ).alias("record"),
+                col("value").alias("_raw_json"),
+            )
+            .select(
+                "record.*",
+                col("_raw_json")
+                .rlike(r'"amount"\s*:\s*"')
+                .alias("amount_is_string"),
+            )
+        )
+
+    else:
+        raise ValueError(f"Unsupported dataset: {dataset}")
+
+    return df
 
 
-def ingest_accounts(spark):
-    print("INGESTING ACCOUNTS")
+def write_bronze(
+    df: DataFrame,
+    output_path: Path,
+    dataset: str,
+) -> None:
+    """Write a Bronze dataset as a Delta table."""
 
-    df = spark.read.csv(str(ACCOUNTS_FILE), header=True)
-    df = add_metadata(df, "accounts.csv")
+    print(f"Writing Bronze {dataset} to: {output_path}")
 
-    write_bronze(df, OUTPUT_DIR / "accounts", "accounts")
+    (
+        df.write
+        .format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .option("compression", "snappy")
+        .save(str(output_path))
+    )
 
-
-def ingest_customers(spark):
-    print("INGESTING CUSTOMERS")
-
-    df = spark.read.csv(str(CUSTOMERS_FILE), header=True)
-    df = add_metadata(df, "customers.csv")
-
-    write_bronze(df, OUTPUT_DIR / "customers", "customers")
-
-
-def ingest_transactions(spark):
-    print("INGESTING TRANSACTIONS")
-
-    df = spark.read.json(str(TRANSACTIONS_FILE))
-    df = add_metadata(df, "transactions.jsonl")
-
-    write_bronze(df, OUTPUT_DIR / "transactions", "transactions")
-# ==================================================
-# PART 6: MAIN
-# ==================================================
+    print(f"Bronze {dataset} written successfully.")
 
 
-def main():
-    print("Starting Bronze ingestion...\n")
+def ingest_dataset(
+    spark,
+    dataset: str,
+    source_path: Path,
+    bronze_root: Path,
+) -> None:
+    """Read, enrich and write one source dataset."""
 
-    check_environment()
+    df = read_source(
+        spark=spark,
+        dataset=dataset,
+        source_path=source_path,
+    )
 
-    spark = create_spark_session()
+    df = add_metadata(
+        df=df,
+        source_file=source_path.name,
+    )
+
+    output_path = bronze_root / dataset
+
+    write_bronze(
+        df=df,
+        output_path=output_path,
+        dataset=dataset,
+    )
+
+
+def main() -> None:
+    """Execute the complete Bronze ingestion stage."""
+
+    print("=" * 70)
+    print("STARTING BRONZE INGESTION")
+    print("=" * 70)
+
+    config = load_pipeline_config()
+
+    # Validate all inputs before creating Spark or writing output.
+    input_files = validate_inputs(config)
+
+    bronze_root = resolve_path(
+        config["output"]["bronze_path"]
+    )
+
+    spark = create_spark_session("Bronze Ingestion")
 
     try:
-        ingest_accounts(spark)
-    except Exception as e:
-        print(f"Accounts failed: {e}")
+        for dataset, source_path in input_files.items():
+            ingest_dataset(
+                spark=spark,
+                dataset=dataset,
+                source_path=source_path,
+                bronze_root=bronze_root,
+            )
 
-    try:
-        ingest_customers(spark)
-    except Exception as e:
-        print(f"Customers failed: {e}")
+        print("\n" + "=" * 70)
+        print("BRONZE INGESTION COMPLETED SUCCESSFULLY")
+        print("=" * 70)
 
-    try:
-        ingest_transactions(spark)
-    except Exception as e:
-        print(f"Transactions failed: {e}")
-
-    spark.stop()
-
-    print("Bronze ingestion complete.")
+    finally:
+        spark.stop()
 
 
 if __name__ == "__main__":

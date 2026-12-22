@@ -1,41 +1,16 @@
-"""
-Stage 3 streaming ingestion.
+"""Stage 3: Incremental transaction stream ingestion using Delta Lake."""
 
-Processes JSONL micro-batch files from:
-    /data/stream/
-
-Writes Delta tables to:
-    /data/output/stream_gold/current_balances/
-    /data/output/stream_gold/recent_transactions/
-
-The implementation uses directory polling because the Stage 3 feed is supplied
-as micro-batch JSONL files.
-"""
+from __future__ import annotations
 
 import os
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
-from delta import DeltaTable, configure_spark_with_delta_pip
+from delta.tables import DeltaTable
 from pyspark import StorageLevel
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import (
-    abs as spark_abs,
-    col,
-    concat_ws,
-    coalesce,
-    desc,
-    greatest,
-    lit,
-    max as spark_max,
-    row_number,
-    sum as spark_sum,
-    to_timestamp,
-    trim,
-    upper,
-    when,
-)
+from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql import Window
 from pyspark.sql.types import (
     BooleanType,
     DecimalType,
@@ -44,277 +19,538 @@ from pyspark.sql.types import (
     StructType,
     TimestampType,
 )
-from pyspark.sql.window import Window
+
+from pipeline.config_loader import (
+    load_dq_rules,
+    load_pipeline_config,
+    resolve_path,
+)
+from pipeline.spark_session import (
+    create_spark_session,
+    stop_spark_session,
+)
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+MONEY_TYPE = DecimalType(18, 2)
+
+SUPPORTED_TRANSACTION_TYPES = [
+    "DEBIT",
+    "CREDIT",
+    "FEE",
+    "REVERSAL",
+]
 
 
-def get_data_root():
-    docker_data_root = Path("/data")
+def stream_schema() -> StructType:
+    """Return the expected Stage 3 JSONL event schema."""
 
-    if docker_data_root.exists():
-        return docker_data_root
-
-    return PROJECT_ROOT / "data"
-
-
-DATA_ROOT = get_data_root()
-STREAM_DIR = DATA_ROOT / "stream"
-OUTPUT_DIR = DATA_ROOT / "output"
-GOLD_DIR = OUTPUT_DIR / "gold"
-STREAM_GOLD_DIR = OUTPUT_DIR / "stream_gold"
-
-DIM_ACCOUNTS_PATH = GOLD_DIR / "dim_accounts"
-CURRENT_BALANCES_PATH = STREAM_GOLD_DIR / "current_balances"
-RECENT_TRANSACTIONS_PATH = STREAM_GOLD_DIR / "recent_transactions"
-
-
-def create_spark_session():
-    builder = (
-        SparkSession.builder
-        .appName("Stage 3 Stream Ingestion")
-        .master("local[2]")
-        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
-        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
-        .config("spark.sql.parquet.compression.codec", "uncompressed")
-        .config("spark.driver.host", "127.0.0.1")
-        .config("spark.driver.bindAddress", "127.0.0.1")
-        .config("spark.local.hostname", "localhost")
-        .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.ui.enabled", "false")
-        .config("spark.driver.memory", "1g")
-    )
-
-    return configure_spark_with_delta_pip(builder).getOrCreate()
-
-
-def delta_exists(path):
-    return (Path(path) / "_delta_log").exists()
+    return StructType([
+        StructField("transaction_id", StringType(), True),
+        StructField("account_id", StringType(), True),
+        StructField("transaction_date", StringType(), True),
+        StructField("transaction_time", StringType(), True),
+        StructField("transaction_type", StringType(), True),
+        StructField("merchant_category", StringType(), True),
+        StructField("merchant_subcategory", StringType(), True),
+        StructField("amount", StringType(), True),
+        StructField("currency", StringType(), True),
+        StructField("channel", StringType(), True),
+        StructField(
+            "location",
+            StructType([
+                StructField("province", StringType(), True),
+                StructField("city", StringType(), True),
+                StructField(
+                    "coordinates",
+                    StringType(),
+                    True,
+                ),
+            ]),
+            True,
+        ),
+        StructField(
+            "metadata",
+            StructType([
+                StructField("device_id", StringType(), True),
+                StructField("session_id", StringType(), True),
+                StructField("retry_flag", BooleanType(), True),
+            ]),
+            True,
+        ),
+    ])
 
 
-def stream_schema():
-    location_schema = StructType(
-        [
-            StructField("province", StringType(), True),
-            StructField("city", StringType(), True),
-            StructField("coordinates", StringType(), True),
-        ]
-    )
+def current_balances_schema() -> StructType:
+    """Return the required current_balances output schema."""
 
-    metadata_schema = StructType(
-        [
-            StructField("device_id", StringType(), True),
-            StructField("session_id", StringType(), True),
-            StructField("retry_flag", BooleanType(), True),
-        ]
-    )
-
-    return StructType(
-        [
-            StructField("transaction_id", StringType(), True),
-            StructField("account_id", StringType(), True),
-            StructField("transaction_date", StringType(), True),
-            StructField("transaction_time", StringType(), True),
-            StructField("transaction_type", StringType(), True),
-            StructField("merchant_category", StringType(), True),
-            StructField("merchant_subcategory", StringType(), True),
-            StructField("amount", StringType(), True),
-            StructField("currency", StringType(), True),
-            StructField("channel", StringType(), True),
-            StructField("location", location_schema, True),
-            StructField("metadata", metadata_schema, True),
-        ]
-    )
+    return StructType([
+        StructField("account_id", StringType(), False),
+        StructField("current_balance", MONEY_TYPE, False),
+        StructField("last_transaction_timestamp", TimestampType(), False),
+        StructField("updated_at", TimestampType(), False),
+    ])
 
 
-def current_balances_schema():
-    return StructType(
-        [
-            StructField("account_id", StringType(), False),
-            StructField("current_balance", DecimalType(18, 2), False),
-            StructField("last_transaction_timestamp", TimestampType(), False),
-            StructField("updated_at", TimestampType(), False),
-        ]
-    )
+def recent_transactions_schema() -> StructType:
+    """Return the required recent_transactions output schema."""
+
+    return StructType([
+        StructField("account_id", StringType(), False),
+        StructField("transaction_id", StringType(), False),
+        StructField("transaction_timestamp", TimestampType(), False),
+        StructField("amount", MONEY_TYPE, False),
+        StructField("transaction_type", StringType(), False),
+        StructField("channel", StringType(), True),
+        StructField("updated_at", TimestampType(), False),
+    ])
 
 
-def recent_transactions_schema():
-    return StructType(
-        [
-            StructField("account_id", StringType(), False),
-            StructField("transaction_id", StringType(), False),
-            StructField("transaction_timestamp", TimestampType(), False),
-            StructField("amount", DecimalType(18, 2), False),
-            StructField("transaction_type", StringType(), False),
-            StructField("channel", StringType(), True),
-            StructField("updated_at", TimestampType(), False),
-        ]
-    )
+def delta_exists(path: Path) -> bool:
+    """Check whether a Delta table exists at a path."""
+
+    return (path / "_delta_log").is_dir()
 
 
-def write_delta_overwrite(df, path):
+def write_delta_overwrite(
+    dataframe: DataFrame,
+    path: Path,
+    compression: str,
+) -> None:
+    """Write a Delta table using the configured Parquet compression."""
+
     (
-        df.write
+        dataframe.write
         .format("delta")
         .mode("overwrite")
         .option("overwriteSchema", "true")
-        .option("compression", "uncompressed")
+        .option("compression", compression)
         .save(str(path))
     )
 
 
-def create_empty_tables(spark):
-    STREAM_GOLD_DIR.mkdir(parents=True, exist_ok=True)
+def create_empty_tables(
+    spark: SparkSession,
+    current_balances_path: Path,
+    recent_transactions_path: Path,
+    compression: str,
+) -> None:
+    """Create the two output tables if they do not already exist."""
 
-    if not delta_exists(CURRENT_BALANCES_PATH):
-        empty_current = spark.sql(
-            """
-            SELECT
-                CAST(NULL AS STRING) AS account_id,
-                CAST(NULL AS DECIMAL(18,2)) AS current_balance,
-                CAST(NULL AS TIMESTAMP) AS last_transaction_timestamp,
-                CAST(NULL AS TIMESTAMP) AS updated_at
-            WHERE 1 = 0
-            """
+    current_balances_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+    recent_transactions_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    if not delta_exists(current_balances_path):
+        empty_balances = spark.createDataFrame(
+            [],
+            current_balances_schema(),
         )
-
-        write_delta_overwrite(empty_current, CURRENT_BALANCES_PATH)
-        print(f"Created empty current_balances table at: {CURRENT_BALANCES_PATH}")
-
-    if not delta_exists(RECENT_TRANSACTIONS_PATH):
-        empty_recent = spark.sql(
-            """
-            SELECT
-                CAST(NULL AS STRING) AS account_id,
-                CAST(NULL AS STRING) AS transaction_id,
-                CAST(NULL AS TIMESTAMP) AS transaction_timestamp,
-                CAST(NULL AS DECIMAL(18,2)) AS amount,
-                CAST(NULL AS STRING) AS transaction_type,
-                CAST(NULL AS STRING) AS channel,
-                CAST(NULL AS TIMESTAMP) AS updated_at
-            WHERE 1 = 0
-            """
+        write_delta_overwrite(
+            empty_balances,
+            current_balances_path,
+            compression,
         )
+        print("Created empty current_balances Delta table.")
 
-        write_delta_overwrite(empty_recent, RECENT_TRANSACTIONS_PATH)
-        print(f"Created empty recent_transactions table at: {RECENT_TRANSACTIONS_PATH}")
+    if not delta_exists(recent_transactions_path):
+        empty_recent = spark.createDataFrame(
+            [],
+            recent_transactions_schema(),
+        )
+        write_delta_overwrite(
+            empty_recent,
+            recent_transactions_path,
+            compression,
+        )
+        print("Created empty recent_transactions Delta table.")
 
 
-def list_stream_files():
-    if not STREAM_DIR.exists():
-        return []
+def load_dim_accounts(
+    spark: SparkSession,
+    gold_path: Path,
+) -> DataFrame:
+    """Load the Gold account dimension required by streaming."""
 
-    return sorted(STREAM_DIR.glob("stream_*.jsonl"))
+    accounts_path = gold_path / "dim_accounts"
 
-
-def load_dim_accounts(spark):
-    if not delta_exists(DIM_ACCOUNTS_PATH):
+    if not delta_exists(accounts_path):
         raise FileNotFoundError(
-            f"dim_accounts Delta table not found at {DIM_ACCOUNTS_PATH}. "
-            "Run the batch pipeline before Stage 3 streaming."
+            f"Gold account dimension not found: {accounts_path}"
         )
 
-    return (
+    accounts = (
         spark.read
         .format("delta")
-        .load(str(DIM_ACCOUNTS_PATH))
-        .select(
-            col("account_id"),
-            col("current_balance").cast(DecimalType(18, 2)).alias("snapshot_balance"),
+        .load(str(accounts_path))
+    )
+
+    required_columns = {
+        "account_id",
+        "current_balance",
+        "last_activity_date",
+        "open_date",
+    }
+
+    missing_columns = required_columns - set(accounts.columns)
+
+    if missing_columns:
+        raise ValueError(
+            "Gold dim_accounts is missing required columns: "
+            f"{sorted(missing_columns)}"
         )
+
+    return accounts.select(
+        F.col("account_id").cast("string").alias("account_id"),
+        F.col("current_balance").cast(MONEY_TYPE).alias(
+            "snapshot_balance"
+        ),
+        F.col("last_activity_date"),
+        F.col("open_date"),
     )
 
 
-def clean_events(spark, stream_file, processed_at):
-    raw = spark.read.schema(stream_schema()).json(str(stream_file))
+def initialise_current_balances(
+    spark: SparkSession,
+    dim_accounts: DataFrame,
+    current_balances_path: Path,
+    compression: str,
+) -> None:
+    """
+    Seed current_balances with every Gold account.
 
-    events = (
+    Existing streaming balances are preserved on reruns. Only accounts
+    not already present in the target table are inserted.
+    """
+
+    if not delta_exists(current_balances_path):
+        empty_balances = spark.createDataFrame(
+            [],
+            current_balances_schema(),
+        )
+        write_delta_overwrite(
+            empty_balances,
+            current_balances_path,
+            compression,
+        )
+
+    baseline = (
+        dim_accounts
+        .select(
+            "account_id",
+            F.col("snapshot_balance").alias("current_balance"),
+            F.coalesce(
+                F.to_timestamp("last_activity_date"),
+                F.to_timestamp("open_date"),
+                F.current_timestamp(),
+            ).alias("last_transaction_timestamp"),
+            F.current_timestamp().alias("updated_at"),
+        )
+        .filter(
+            F.col("account_id").isNotNull()
+            & F.col("current_balance").isNotNull()
+        )
+    )
+
+    target = DeltaTable.forPath(
+        spark,
+        str(current_balances_path),
+    )
+
+    (
+        target.alias("target")
+        .merge(
+            baseline.alias("source"),
+            "target.account_id = source.account_id",
+        )
+        .whenNotMatchedInsertAll()
+        .execute()
+    )
+
+    print(
+        "Initialised current_balances from Gold account dimension."
+    )
+
+
+def parse_transaction_timestamp() -> F.Column:
+    """Build a timestamp expression supporting recognised date formats."""
+
+    combined = F.concat_ws(
+        " ",
+        F.trim(F.col("transaction_date")),
+        F.trim(F.col("transaction_time")),
+    )
+
+    return F.coalesce(
+        F.to_timestamp(combined, "yyyy-MM-dd HH:mm:ss"),
+        F.to_timestamp(combined, "dd/MM/yyyy HH:mm:ss"),
+        F.to_timestamp(combined, "MM/dd/yyyy HH:mm:ss"),
+        F.to_timestamp(combined, "yyyy/MM/dd HH:mm:ss"),
+        F.to_timestamp(combined, "yyyy-MM-dd HH:mm:ss.SSS"),
+        F.to_timestamp(F.col("transaction_date")),
+    )
+
+
+def get_currency_rules(config: dict) -> tuple[list[str], str]:
+    """Read accepted currency representations from the DQ rules."""
+
+    rules = load_dq_rules(config)
+    currency_rule = (
+        rules.get("dq_rules", {})
+        .get("currency_variants", {})
+    )
+
+    accepted = currency_rule.get(
+        "accepted_values",
+        ["ZAR", "zar", "R", "r", "RAND", "rand",
+         "RANDS", "rands", "710"],
+    )
+
+    standard = currency_rule.get("standard_value", "ZAR")
+
+    return (
+        [str(value).strip().upper() for value in accepted],
+        str(standard).strip().upper(),
+    )
+
+
+def clean_events(
+    spark: SparkSession,
+    file_path: Path,
+    accepted_currencies: list[str],
+    standard_currency: str,
+) -> tuple[DataFrame, dict]:
+    """
+    Read, validate, standardise and deterministically deduplicate events.
+
+    Invalid records are excluded from processing and their rejection
+    reasons are reported to the caller.
+    """
+
+    raw = (
+        spark.read
+        .schema(stream_schema())
+        .option("mode", "FAILFAST")
+        .json(str(file_path))
+    )
+
+    normalised = (
         raw
-        .withColumn("transaction_id", trim(col("transaction_id")))
-        .withColumn("account_id", trim(col("account_id")))
-        .withColumn("transaction_type", upper(trim(col("transaction_type"))))
-        .withColumn("amount", col("amount").cast(DecimalType(18, 2)))
+        .withColumn(
+            "transaction_id",
+            F.trim(F.col("transaction_id")),
+        )
+        .withColumn(
+            "account_id",
+            F.trim(F.col("account_id")),
+        )
+        .withColumn(
+            "transaction_type",
+            F.upper(F.trim(F.col("transaction_type"))),
+        )
+        .withColumn(
+            "currency_raw",
+            F.upper(F.trim(F.col("currency"))),
+        )
+        .withColumn(
+            "amount",
+            F.regexp_replace(
+                F.trim(F.col("amount")),
+                r"^[Rr]\s*",
+                "",
+            ).cast(MONEY_TYPE),
+        )
         .withColumn(
             "transaction_timestamp",
-            to_timestamp(concat_ws(" ", col("transaction_date"), col("transaction_time"))),
+            parse_transaction_timestamp(),
         )
-        .withColumn("updated_at", lit(processed_at).cast(TimestampType()))
-        .where(col("transaction_id").isNotNull())
-        .where(col("account_id").isNotNull())
-        .where(col("transaction_timestamp").isNotNull())
-        .where(col("amount").isNotNull())
-        .where(col("transaction_type").isin("DEBIT", "CREDIT", "FEE", "REVERSAL"))
-        .dropDuplicates(["account_id", "transaction_id"])
+        .withColumn(
+            "currency_valid",
+            F.col("currency_raw").isin(accepted_currencies),
+        )
+        .withColumn(
+            "currency",
+            F.when(
+                F.col("currency_raw").isin(accepted_currencies),
+                F.lit(standard_currency),
+            ).otherwise(F.col("currency_raw")),
+        )
+        .withColumn(
+            "retry_priority",
+            F.when(
+                F.col("metadata.retry_flag").isNull(),
+                F.lit(2),
+            )
+            .when(
+                F.col("metadata.retry_flag") == F.lit(False),
+                F.lit(0),
+            )
+            .otherwise(F.lit(1)),
+        )
     )
 
-    return events
-
-
-def add_balance_delta(events):
-    amount_abs = spark_abs(col("amount")).cast(DecimalType(18, 2))
-
-    return events.withColumn(
-        "balance_delta",
-        when(col("transaction_type").isin("CREDIT", "REVERSAL"), amount_abs)
-        .otherwise(-amount_abs)
-        .cast(DecimalType(18, 2)),
+    missing_required = (
+        F.col("transaction_id").isNull()
+        | (F.col("transaction_id") == "")
+        | F.col("account_id").isNull()
+        | (F.col("account_id") == "")
     )
 
+    invalid_type_or_amount = (
+        F.col("amount").isNull()
+        | F.col("transaction_type").isNull()
+        | (~F.col("transaction_type").isin(
+            SUPPORTED_TRANSACTION_TYPES
+        ))
+        | F.col("currency_raw").isNull()
+        | (~F.col("currency_valid"))
+    )
 
-def update_current_balances(spark, events, dim_accounts):
-    events_with_delta = add_balance_delta(events)
+    invalid_date = F.col("transaction_timestamp").isNull()
 
-    batch_updates = (
-        events_with_delta
+    metrics_row = (
+        normalised
+        .agg(
+            F.count("*").alias("input_records"),
+            F.sum(
+                F.when(missing_required, 1).otherwise(0)
+            ).alias("missing_required"),
+            F.sum(
+                F.when(invalid_type_or_amount, 1).otherwise(0)
+            ).alias("invalid_type_or_amount"),
+            F.sum(
+                F.when(invalid_date, 1).otherwise(0)
+            ).alias("invalid_date"),
+        )
+        .first()
+    )
+
+    metrics = {
+        key: int(value or 0)
+        for key, value in metrics_row.asDict().items()
+    }
+
+    valid = normalised.filter(
+        (~missing_required)
+        & (~invalid_type_or_amount)
+        & (~invalid_date)
+    )
+
+    valid_before_deduplication = valid.count()
+
+    deduplication_window = (
+        Window
+        .partitionBy("account_id", "transaction_id")
+        .orderBy(
+            F.col("retry_priority").asc(),
+            F.col("transaction_timestamp").asc(),
+            F.col("amount").asc_nulls_last(),
+            F.col("transaction_type").asc_nulls_last(),
+            F.col("channel").asc_nulls_last(),
+        )
+    )
+
+    valid = (
+        valid
+        .withColumn(
+            "_duplicate_rank",
+            F.row_number().over(deduplication_window),
+        )
+        .filter(F.col("_duplicate_rank") == 1)
+        .drop("_duplicate_rank", "retry_priority", "currency_valid")
+    )
+
+    metrics["valid_before_deduplication"] = (
+        valid_before_deduplication
+    )
+    metrics["valid_after_deduplication"] = valid.count()
+    metrics["duplicates_removed"] = (
+        valid_before_deduplication
+        - metrics["valid_after_deduplication"]
+    )
+
+    return valid, metrics
+
+
+def update_current_balances(
+    spark: SparkSession,
+    events: DataFrame,
+    current_balances_path: Path,
+) -> None:
+    """
+    Apply transaction effects to current account balances.
+
+    CREDIT and REVERSAL increase balances.
+    DEBIT and FEE decrease balances.
+    """
+
+    balance_changes = (
+        events
+        .withColumn(
+            "balance_delta",
+            F.when(
+                F.col("transaction_type").isin(
+                    ["CREDIT", "REVERSAL"]
+                ),
+                F.abs(F.col("amount")),
+            )
+            .otherwise(-F.abs(F.col("amount"))),
+        )
         .groupBy("account_id")
         .agg(
-            spark_sum("balance_delta").cast(DecimalType(18, 2)).alias("batch_delta"),
-            spark_max("transaction_timestamp").alias("batch_last_transaction_timestamp"),
-            spark_max("updated_at").alias("updated_at"),
+            F.sum("balance_delta").cast(MONEY_TYPE).alias(
+                "balance_delta"
+            ),
+            F.max("transaction_timestamp").alias(
+                "batch_last_transaction_timestamp"
+            ),
         )
     )
 
     existing = (
         spark.read
         .format("delta")
-        .load(str(CURRENT_BALANCES_PATH))
-        .select(
-            col("account_id"),
-            col("current_balance").alias("existing_balance"),
-            col("last_transaction_timestamp").alias("existing_last_transaction_timestamp"),
-        )
+        .load(str(current_balances_path))
     )
 
-    zero_decimal = lit(0).cast(DecimalType(18, 2))
-
-    source_updates = (
-        batch_updates.alias("b")
-        .join(existing.alias("e"), col("b.account_id") == col("e.account_id"), "left")
-        .join(dim_accounts.alias("a"), col("b.account_id") == col("a.account_id"), "left")
+    updates = (
+        balance_changes.alias("batch")
+        .join(
+            existing.alias("current"),
+            F.col("batch.account_id")
+            == F.col("current.account_id"),
+            "left",
+        )
         .select(
-            col("b.account_id").alias("account_id"),
+            F.col("batch.account_id").alias("account_id"),
             (
-                coalesce(col("e.existing_balance"), col("a.snapshot_balance"), zero_decimal)
-                + col("b.batch_delta")
-            ).cast(DecimalType(18, 2)).alias("current_balance"),
-            greatest(
-                coalesce(
-                    col("e.existing_last_transaction_timestamp"),
-                    col("b.batch_last_transaction_timestamp"),
-                ),
-                col("b.batch_last_transaction_timestamp"),
+                F.coalesce(
+                    F.col("current.current_balance"),
+                    F.lit(0).cast(MONEY_TYPE),
+                )
+                + F.col("batch.balance_delta")
+            ).cast(MONEY_TYPE).alias("current_balance"),
+            F.greatest(
+                F.col("current.last_transaction_timestamp"),
+                F.col("batch.batch_last_transaction_timestamp"),
             ).alias("last_transaction_timestamp"),
-            col("b.updated_at").alias("updated_at"),
+            F.current_timestamp().alias("updated_at"),
         )
     )
 
-    target = DeltaTable.forPath(spark, str(CURRENT_BALANCES_PATH))
+    target = DeltaTable.forPath(
+        spark,
+        str(current_balances_path),
+    )
 
     (
         target.alias("target")
         .merge(
-            source_updates.alias("source"),
+            updates.alias("source"),
             "target.account_id = source.account_id",
         )
         .whenMatchedUpdateAll()
@@ -323,23 +559,40 @@ def update_current_balances(spark, events, dim_accounts):
     )
 
 
-def update_recent_transactions(spark, events):
-    new_recent = events.select(
-        col("account_id"),
-        col("transaction_id"),
-        col("transaction_timestamp"),
-        col("amount").cast(DecimalType(18, 2)).alias("amount"),
-        col("transaction_type"),
-        col("channel"),
-        col("updated_at"),
+def update_recent_transactions(
+    spark: SparkSession,
+    events: DataFrame,
+    recent_transactions_path: Path,
+    recent_limit: int,
+    compression: str,
+) -> None:
+    """Merge new events and retain the latest N transactions per account."""
+
+    incoming = (
+        events
+        .select(
+            "account_id",
+            "transaction_id",
+            "transaction_timestamp",
+            "amount",
+            "transaction_type",
+            "channel",
+        )
+        .withColumn(
+            "updated_at",
+            F.current_timestamp(),
+        )
     )
 
-    target = DeltaTable.forPath(spark, str(RECENT_TRANSACTIONS_PATH))
+    target = DeltaTable.forPath(
+        spark,
+        str(recent_transactions_path),
+    )
 
     (
         target.alias("target")
         .merge(
-            new_recent.alias("source"),
+            incoming.alias("source"),
             """
             target.account_id = source.account_id
             AND target.transaction_id = source.transaction_id
@@ -350,120 +603,328 @@ def update_recent_transactions(spark, events):
         .execute()
     )
 
-    recent = spark.read.format("delta").load(str(RECENT_TRANSACTIONS_PATH))
+    all_transactions = (
+        spark.read
+        .format("delta")
+        .load(str(recent_transactions_path))
+    )
 
-    recent_window = Window.partitionBy("account_id").orderBy(
-        desc("transaction_timestamp"),
-        desc("updated_at"),
-        desc("transaction_id"),
+    ranking_window = (
+        Window
+        .partitionBy("account_id")
+        .orderBy(
+            F.col("transaction_timestamp").desc(),
+            F.col("updated_at").desc(),
+            F.col("transaction_id").desc(),
+        )
     )
 
     retained = (
-        recent
-        .withColumn("recent_rank", row_number().over(recent_window))
-        .where(col("recent_rank") <= 50)
-        .drop("recent_rank")
+        all_transactions
+        .withColumn(
+            "_transaction_rank",
+            F.row_number().over(ranking_window),
+        )
+        .filter(F.col("_transaction_rank") <= recent_limit)
+        .drop("_transaction_rank")
         .localCheckpoint(eager=True)
     )
 
-    write_delta_overwrite(retained, RECENT_TRANSACTIONS_PATH)
-
-
-def process_file(spark, stream_file, dim_accounts):
-    processed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-
-    print(f"Processing stream file: {stream_file.name}")
-
-    events = clean_events(spark, stream_file, processed_at)
-
-    valid_events = (
-        events.alias("s")
-        .join(
-            dim_accounts.select("account_id").alias("a"),
-            col("s.account_id") == col("a.account_id"),
-            "inner",
-        )
-        .select("s.*")
+    write_delta_overwrite(
+        retained,
+        recent_transactions_path,
+        compression,
     )
 
-    valid_events = valid_events.persist(StorageLevel.MEMORY_AND_DISK)
-    record_count = valid_events.count()
 
-    if record_count == 0:
-        print(f"No valid records in {stream_file.name}")
-        valid_events.unpersist()
-        return 0
+def list_stream_files(stream_dir: Path) -> list[Path]:
+    """Return stream JSONL files in chronological filename order."""
 
-    update_current_balances(spark, valid_events, dim_accounts)
-    update_recent_transactions(spark, valid_events)
+    if not stream_dir.is_dir():
+        return []
 
-    valid_events.unpersist()
-
-    print(f"Processed {record_count} records from {stream_file.name}")
-
-    return record_count
+    return sorted(
+        path
+        for path in stream_dir.glob("stream_*.jsonl")
+        if path.is_file()
+    )
 
 
-def run_stream_ingestion():
-    poll_interval = int(os.getenv("STREAM_POLL_INTERVAL_SECONDS", "10"))
-    quiesce_seconds = int(os.getenv("STREAM_QUIESCE_SECONDS", "60"))
-    max_runtime_seconds = int(os.getenv("STREAM_MAX_RUNTIME_SECONDS", "900"))
+def process_file(
+    spark: SparkSession,
+    file_path: Path,
+    dim_account_ids: DataFrame,
+    current_balances_path: Path,
+    recent_transactions_path: Path,
+    accepted_currencies: list[str],
+    standard_currency: str,
+    recent_limit: int,
+    compression: str,
+) -> None:
+    """Process one stream file and update both streaming Gold tables."""
 
-    print("Starting Stage 3 stream ingestion")
-    print(f"STREAM_DIR: {STREAM_DIR}")
-    print(f"STREAM_GOLD_DIR: {STREAM_GOLD_DIR}")
+    print(f"\nProcessing stream file: {file_path.name}")
 
-    spark = create_spark_session()
+    events, metrics = clean_events(
+        spark,
+        file_path,
+        accepted_currencies,
+        standard_currency,
+    )
+
+    print(f"  Input records: {metrics['input_records']}")
+    print(
+        "  Missing required fields: "
+        f"{metrics['missing_required']}"
+    )
+    print(
+        "  Invalid type, amount or currency: "
+        f"{metrics['invalid_type_or_amount']}"
+    )
+    print(f"  Invalid dates: {metrics['invalid_date']}")
+    print(
+        "  Valid before deduplication: "
+        f"{metrics['valid_before_deduplication']}"
+    )
+    print(
+        "  Duplicate records removed: "
+        f"{metrics['duplicates_removed']}"
+    )
+
+    orphaned = events.join(
+        dim_account_ids,
+        on="account_id",
+        how="left_anti",
+    )
+
+    orphan_count = orphaned.count()
+
+    valid_events = events.join(
+        dim_account_ids,
+        on="account_id",
+        how="left_semi",
+    )
+
+    valid_count = valid_events.count()
+
+    print(f"  Orphaned account events: {orphan_count}")
+    print(f"  Accepted events: {valid_count}")
+
+    if valid_count == 0:
+        print("  No valid events to apply.")
+        return
+
+    valid_events = valid_events.persist(
+        StorageLevel.MEMORY_AND_DISK
+    )
 
     try:
-        spark.sparkContext.setCheckpointDir(str(OUTPUT_DIR / "_checkpoints" / "stream_ingest"))
+        update_current_balances(
+            spark,
+            valid_events,
+            current_balances_path,
+        )
 
-        create_empty_tables(spark)
+        update_recent_transactions(
+            spark,
+            valid_events,
+            recent_transactions_path,
+            recent_limit,
+            compression,
+        )
 
-        if not STREAM_DIR.exists():
-            print(f"Stream directory does not exist: {STREAM_DIR}")
-            print("Empty stream_gold Delta tables are available.")
-            return
-
-        dim_accounts = load_dim_accounts(spark).persist(StorageLevel.MEMORY_AND_DISK)
-        dim_accounts.count()
-
-        start_time = time.time()
-        last_file_time = time.time()
-        processed_files = set()
-        total_records = 0
-
-        while True:
-            stream_files = list_stream_files()
-            new_files = [file_path for file_path in stream_files if file_path.name not in processed_files]
-
-            if new_files:
-                for stream_file in new_files:
-                    total_records += process_file(spark, stream_file, dim_accounts)
-                    processed_files.add(stream_file.name)
-                    last_file_time = time.time()
-            else:
-                quiet_time = time.time() - last_file_time
-                elapsed_time = time.time() - start_time
-
-                if quiet_time >= quiesce_seconds:
-                    print(f"No new stream files for {int(quiet_time)} seconds. Ending stream ingestion.")
-                    break
-
-                if elapsed_time >= max_runtime_seconds:
-                    print(f"Maximum stream runtime reached after {int(elapsed_time)} seconds.")
-                    break
-
-                time.sleep(poll_interval)
-
-        dim_accounts.unpersist()
-
-        print("Stage 3 stream ingestion complete.")
-        print(f"Files processed: {len(processed_files)}")
-        print(f"Records processed: {total_records}")
+        print("  Current balances updated.")
+        print("  Recent transactions updated.")
 
     finally:
-        spark.stop()
+        valid_events.unpersist()
+
+
+def run_stream_ingestion() -> None:
+    """Run the bounded Stage 3 directory-polling process."""
+
+    config = load_pipeline_config()
+    streaming_config = config.get("streaming", {})
+    spark_config = config.get("spark", {})
+
+    if not streaming_config.get("enabled", True):
+        print("Streaming is disabled in pipeline configuration.")
+        return
+
+    stream_dir = resolve_path(
+        streaming_config.get("input_path", "data/stream")
+    )
+
+    stream_gold_dir = resolve_path(
+        streaming_config.get(
+            "output_path",
+            "data/output/stream_gold",
+        )
+    )
+
+    gold_dir = resolve_path(
+        config["output"].get(
+            "gold_path",
+            "data/output/gold",
+        )
+    )
+
+    current_balances_path = stream_gold_dir / "current_balances"
+    recent_transactions_path = stream_gold_dir / "recent_transactions"
+
+    poll_interval = int(
+        streaming_config.get(
+            "processing_interval_seconds",
+            10,
+        )
+    )
+
+    recent_limit = int(
+        streaming_config.get(
+            "recent_transactions_limit",
+            50,
+        )
+    )
+
+    max_runtime = int(
+        os.getenv(
+            "STREAM_MAX_RUNTIME_SECONDS",
+            str(streaming_config.get("max_runtime_seconds", 900)),
+        )
+    )
+
+    compression = spark_config.get(
+        "parquet_compression",
+        "snappy",
+    )
+
+    if poll_interval <= 0:
+        raise ValueError("Stream polling interval must be positive.")
+
+    if recent_limit <= 0:
+        raise ValueError("Recent transaction limit must be positive.")
+
+    if max_runtime <= 0:
+        raise ValueError("Stream maximum runtime must be positive.")
+
+    accepted_currencies, standard_currency = get_currency_rules(
+        config
+    )
+
+    spark = create_spark_session(
+        "Nedbank Stage 3 Stream Ingestion"
+    )
+
+    dim_accounts = None
+    dim_account_ids = None
+
+    try:
+        stream_gold_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        create_empty_tables(
+            spark,
+            current_balances_path,
+            recent_transactions_path,
+            compression,
+        )
+
+        dim_accounts = load_dim_accounts(
+            spark,
+            gold_dir,
+        ).persist(StorageLevel.MEMORY_AND_DISK)
+
+        account_count = dim_accounts.count()
+
+        print(
+            f"\nLoaded {account_count:,} Gold accounts "
+            "for stream processing."
+        )
+
+        initialise_current_balances(
+            spark,
+            dim_accounts,
+            current_balances_path,
+            compression,
+        )
+
+        dim_account_ids = (
+            dim_accounts
+            .select("account_id")
+            .persist(StorageLevel.MEMORY_AND_DISK)
+        )
+
+        if not stream_dir.is_dir():
+            print(
+                f"\nStream directory not found: {stream_dir}"
+            )
+            print(
+                "Account balances have been initialised. "
+                "No stream files are available in this environment."
+            )
+            return
+
+        processed_files: set[str] = set()
+        start_time = time.monotonic()
+
+        print("\nStarting Stage 3 directory polling.")
+        print(f"Polling interval: {poll_interval} seconds")
+        print(f"Maximum runtime: {max_runtime} seconds")
+        print(f"Recent transaction limit: {recent_limit}")
+
+        while True:
+            elapsed = time.monotonic() - start_time
+
+            if elapsed >= max_runtime:
+                break
+
+            available_files = list_stream_files(stream_dir)
+
+            new_files = [
+                path
+                for path in available_files
+                if path.name not in processed_files
+            ]
+
+            for file_path in new_files:
+                if time.monotonic() - start_time >= max_runtime:
+                    break
+
+                process_file(
+                    spark,
+                    file_path,
+                    dim_account_ids,
+                    current_balances_path,
+                    recent_transactions_path,
+                    accepted_currencies,
+                    standard_currency,
+                    recent_limit,
+                    compression,
+                )
+
+                processed_files.add(file_path.name)
+
+            elapsed = time.monotonic() - start_time
+
+            if elapsed < max_runtime:
+                time.sleep(
+                    min(poll_interval, max_runtime - elapsed)
+                )
+
+        print("\nStage 3 polling window completed.")
+        print(f"Files processed: {len(processed_files)}")
+        print(f"Elapsed time: {time.monotonic() - start_time:.1f}s")
+
+    finally:
+        if dim_account_ids is not None:
+            dim_account_ids.unpersist()
+
+        if dim_accounts is not None:
+            dim_accounts.unpersist()
+
+        stop_spark_session()
 
 
 if __name__ == "__main__":

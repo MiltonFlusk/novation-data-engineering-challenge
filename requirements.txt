@@ -12,3 +12,4 @@
 #
 # Example:
 #   great-expectations==0.18.0
+numpy==1.26.4

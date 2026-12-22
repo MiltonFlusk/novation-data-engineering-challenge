@@ -10,12 +10,13 @@
 #   bash run_tests.sh [options]
 #
 # Options:
+#   --keep-output      Preserve temporary output directory after testing
 #   --stage N           Stage number to test: 1, 2, or 3 (default: 1)
 #   --data-dir PATH     Host directory to mount as /data (default: ./sample)
 #   --stream-dir PATH   Host directory to mount as /data/stream (Stage 3 only)
 #   --image NAME        Docker image to test (default: my-submission:test)
 #   --build             Build the image before testing (runs docker build .)
-#   --timeout N         Per-container timeout in seconds (default: 900 = 15 min)
+#   --timeout N         Per-container timeout in seconds (default: 900 for Stage 1, 1800 for Stages 2 and 3)
 #   --help              Show this help message
 #
 # Examples:
@@ -24,7 +25,7 @@
 #   bash run_tests.sh --stage 3 --stream-dir /tmp/stream-data --build
 #
 # Exit codes:
-#   0   All checks for the active stage passed
+#   0   No checks failed (validation may include skipped checks)
 #   1   One or more checks failed
 # =============================================================================
 
@@ -33,10 +34,13 @@ set -euo pipefail
 # ── Defaults ─────────────────────────────────────────────────────────────────
 STAGE=1
 DATA_DIR="./sample"
+DATA_DIR_EXPLICIT=false
 STREAM_DIR=""
 IMAGE="my-submission:test"
 DO_BUILD=false
-TIMEOUT_SECS=900    # 15 minutes (scoring system uses 30; we're stricter locally)
+KEEP_OUTPUT=false
+TIMEOUT_SECS=""
+TIMEOUT_EXPLICIT=false
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Colour helpers ────────────────────────────────────────────────────────────
@@ -51,22 +55,71 @@ else
     GREEN="" RED="" YELLOW="" BOLD="" RESET=""
 fi
 
-pass() { echo -e "  ${GREEN}[PASS]${RESET} $1"; }
+pass() { echo -e "  ${GREEN}[PASS]${RESET} $1"; PASSES=$((PASSES + 1)); }
 fail() { echo -e "  ${RED}[FAIL]${RESET} $1"; FAILURES=$((FAILURES + 1)); }
+skip() { echo -e "  ${YELLOW}[SKIP]${RESET} $1"; SKIPPED=$((SKIPPED + 1)); }
 info() { echo -e "  ${YELLOW}[INFO]${RESET} $1"; }
 header() { echo -e "\n${BOLD}$1${RESET}"; }
 
+PASSES=0
 FAILURES=0
+SKIPPED=0
+
+# Clean up temporary resources whenever the script exits.
+cleanup() {
+    if [[ -n "${CONTAINER_NAME:-}" ]]; then
+        docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    fi
+
+    if [[ -n "${OUTPUT_DIR:-}" ]]; then
+        if [[ "$KEEP_OUTPUT" == true ]]; then
+            info "Preserving test output at: $OUTPUT_DIR"
+        else
+            rm -rf "$OUTPUT_DIR"
+        fi
+    fi
+    if [[ -n "${SPARK_LOCAL_VOLUME:-}" ]]; then
+        docker volume rm "$SPARK_LOCAL_VOLUME" >/dev/null 2>&1 || true
+    fi
+}
+
+trap cleanup EXIT
 
 # ── Argument parsing ──────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --stage)       STAGE="$2";       shift 2 ;;
-        --data-dir)    DATA_DIR="$2";    shift 2 ;;
-        --stream-dir)  STREAM_DIR="$2";  shift 2 ;;
-        --image)       IMAGE="$2";       shift 2 ;;
-        --build)       DO_BUILD=true;    shift   ;;
-        --timeout)     TIMEOUT_SECS="$2"; shift 2 ;;
+        --stage|--data-dir|--stream-dir|--image|--timeout)
+            OPTION="$1"
+
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "Error: $OPTION requires a value."
+                exit 1
+            fi
+
+            case "$OPTION" in
+                --stage)      STAGE="$2" ;;
+                --data-dir)
+                    DATA_DIR="$2"
+                    DATA_DIR_EXPLICIT=true
+                    ;;
+                --stream-dir) STREAM_DIR="$2" ;;
+                --image)      IMAGE="$2" ;;
+                --timeout)
+                    TIMEOUT_SECS="$2"
+                    TIMEOUT_EXPLICIT=true
+                    ;;
+            esac
+
+            shift 2
+            ;;
+        --build)
+            DO_BUILD=true
+            shift
+            ;;
+        --keep-output)
+            KEEP_OUTPUT=true
+            shift
+            ;;
         --help)
             sed -n '/^# Usage/,/^[^#]/p' "$0" | grep '^#' | sed 's/^# \?//'
             exit 0
@@ -81,6 +134,49 @@ done
 # ── Validate stage argument ───────────────────────────────────────────────────
 if [[ ! "$STAGE" =~ ^[123]$ ]]; then
     echo "Error: --stage must be 1, 2, or 3 (got: $STAGE)"
+    exit 1
+fi
+
+# Set the default timeout according to the challenge stage.
+if [[ "$TIMEOUT_EXPLICIT" == false ]]; then
+    if [[ "$STAGE" == "1" ]]; then
+        TIMEOUT_SECS=900
+    else
+        TIMEOUT_SECS=1800
+    fi
+fi
+
+# Validate timeout.
+if [[ ! "$TIMEOUT_SECS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: --timeout must be a positive integer (got: $TIMEOUT_SECS)"
+    exit 1
+fi
+
+# Validate explicitly supplied data directory.
+if [[ "$DATA_DIR_EXPLICIT" == true && ! -d "$DATA_DIR" ]]; then
+    echo "Error: Data directory does not exist: $DATA_DIR"
+    exit 1
+fi
+
+# Stage 3 requires a streaming input directory.
+if [[ "$STAGE" == "3" ]]; then
+    if [[ -z "$STREAM_DIR" ]]; then
+        echo "Error: Stage 3 requires --stream-dir."
+        exit 1
+    fi
+
+    if [[ ! -d "$STREAM_DIR" ]]; then
+        echo "Error: Streaming directory does not exist: $STREAM_DIR"
+        exit 1
+    fi
+elif [[ -n "$STREAM_DIR" && ! -d "$STREAM_DIR" ]]; then
+    echo "Error: Streaming directory does not exist: $STREAM_DIR"
+    exit 1
+fi
+
+# Verify Windows path conversion utility.
+if ! command -v cygpath >/dev/null 2>&1; then
+    echo "Error: cygpath is required for Docker Desktop path conversion."
     exit 1
 fi
 
@@ -102,6 +198,17 @@ fi
 
 if [[ -n "$STREAM_DIR" ]]; then
     STREAM_DIR="$(cd "$STREAM_DIR" && pwd)"
+fi
+
+# Convert host paths to Windows format for Docker Desktop.
+DATA_DIR_DOCKER=""
+if [[ -n "$DATA_DIR" ]]; then
+    DATA_DIR_DOCKER="$(cygpath -m "$DATA_DIR")"
+fi
+
+STREAM_DIR_DOCKER=""
+if [[ -n "$STREAM_DIR" ]]; then
+    STREAM_DIR_DOCKER="$(cygpath -m "$STREAM_DIR")"
 fi
 
 # ── Summary banner ────────────────────────────────────────────────────────────
@@ -139,7 +246,6 @@ else
     else
         fail "Image '$IMAGE' not found. Build it first or pass --build"
         echo "  Hint: docker build -t $IMAGE ."
-        FAILURES=$((FAILURES + 1))
         # Cannot proceed without an image
         echo ""
         echo -e "${RED}Cannot run remaining checks without a valid image.${RESET}"
@@ -153,16 +259,25 @@ fi
 header "Check 2: Container runs and exits 0"
 
 if [[ -z "$DATA_DIR" ]]; then
-    fail "No data directory available — skipping container run"
+    skip "No data directory available — container run skipped"
     info "Provide sample data with --data-dir to enable this check"
 else
     # Prepare a fresh, empty output directory so we test against a clean run
     OUTPUT_DIR="$(mktemp -d /tmp/de_test_output.XXXXXX)"
-    mkdir -p "$OUTPUT_DIR"
+	mkdir -p "$OUTPUT_DIR"
+	OUTPUT_DIR_DOCKER="$(cygpath -m "$OUTPUT_DIR")"
+        OUTPUT_DIR_DUCKDB="$(cygpath -m "$OUTPUT_DIR")"
+
+	# Use a Docker-managed volume for Spark shuffle storage
+	SPARK_LOCAL_VOLUME="de_test_spark_$$"
+	docker volume create "$SPARK_LOCAL_VOLUME" >/dev/null
 
     # Build the docker run command using the same security flags as the scorer
+    CONTAINER_NAME="de_test_${STAGE}_$$"
+
     DOCKER_RUN_CMD=(
         docker run --rm
+        --name "$CONTAINER_NAME"
         --network=none
         --memory=2g --memory-swap=2g
         --cpus=2
@@ -172,36 +287,39 @@ else
         --cap-drop=ALL
         --security-opt no-new-privileges
         -e PYTHONDONTWRITEBYTECODE=1
-        -v "${DATA_DIR}/input:/data/input:ro"
-        -v "${DATA_DIR}/config:/data/config:ro"
-        -v "${OUTPUT_DIR}:/data/output:rw"
+        -e "PIPELINE_TIMEOUT_SECONDS=${TIMEOUT_SECS}"
+	-e SPARK_LOCAL_DIRS=/spark-local
+	--mount "type=volume,source=${SPARK_LOCAL_VOLUME},target=/spark-local"
+        -v "${DATA_DIR_DOCKER}/input:/data/input:ro"
+        -v "${DATA_DIR_DOCKER}/config:/data/config:ro"
+        -v "${OUTPUT_DIR_DOCKER}:/data/output:rw"
     )
 
     # Stage 3: also mount the stream directory
     if [[ "$STAGE" == "3" ]] && [[ -n "$STREAM_DIR" ]]; then
-        DOCKER_RUN_CMD+=(-v "${STREAM_DIR}:/data/stream:ro")
+        DOCKER_RUN_CMD+=(-v "${STREAM_DIR_DOCKER}:/data/stream:ro")
     fi
 
     DOCKER_RUN_CMD+=("$IMAGE")
 
     info "Running container (timeout: ${TIMEOUT_SECS}s)..."
 
-    # Use 'timeout' if available, otherwise fall back to plain docker run
+    # Require the timeout utility to prevent indefinitely running containers.
+    if ! command -v timeout > /dev/null 2>&1; then
+        fail "Required utility 'timeout' is unavailable. Install it before running the test harness."
+        exit 1
+    fi
+
     TIMED_OUT=false
-    if command -v timeout > /dev/null 2>&1; then
-        if timeout "$TIMEOUT_SECS" "${DOCKER_RUN_CMD[@]}" > /tmp/container_run.log 2>&1; then
-            EXIT_CODE=0
-        else
-            EXIT_CODE=$?
-            if [[ $EXIT_CODE -eq 124 ]]; then
-                TIMED_OUT=true
-            fi
-        fi
+    if MSYS_NO_PATHCONV=1 timeout "$TIMEOUT_SECS" "${DOCKER_RUN_CMD[@]}" > /tmp/container_run.log 2>&1; then
+        EXIT_CODE=0
     else
-        if "${DOCKER_RUN_CMD[@]}" > /tmp/container_run.log 2>&1; then
-            EXIT_CODE=0
-        else
-            EXIT_CODE=$?
+        EXIT_CODE=$?
+        if [[ $EXIT_CODE -eq 124 ]]; then
+            TIMED_OUT=true
+            info "Stopping timed-out container '$CONTAINER_NAME'..."
+            docker stop --time 10 "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
         fi
     fi
 
@@ -259,9 +377,8 @@ else
     # ==========================================================================
     header "Check 4: Gold layer Delta tables readable by DuckDB"
 
-    # We run DuckDB inside a fresh container using the base image so the
-    # participant doesn't need DuckDB installed on their host machine.
-    # If the base image is not available, we try a direct host duckdb call.
+    # DuckDB is detected and executed directly on the host.
+    # If unavailable, only the Delta table structure can be checked.
 
     GOLD_TABLES=("fact_transactions" "dim_accounts" "dim_customers")
     DUCKDB_AVAILABLE=false
@@ -274,6 +391,8 @@ else
     check_gold_table_duckdb() {
         local table="$1"
         local table_path="$OUTPUT_DIR/gold/$table"
+        local table_path_duckdb
+        table_path_duckdb="$(cygpath -m "$table_path")"
 
         if [[ ! -d "$table_path" ]]; then
             fail "gold/$table/ directory not found"
@@ -283,20 +402,21 @@ else
         if $DUCKDB_AVAILABLE; then
             # Run DuckDB directly on the host
             local row_count
-            row_count=$(duckdb -c "INSTALL delta; LOAD delta; SELECT COUNT(*) FROM delta_scan('${table_path}');" 2>/dev/null | grep -E '^[0-9]+$' | head -1 || echo "ERROR")
+            row_count=$(duckdb -csv -noheader -c "INSTALL delta; LOAD delta; SELECT COUNT(*) FROM delta_scan('${table_path_duckdb}');" 2>/dev/null | grep -E '^[0-9]+$' | head -1 || echo "ERROR")
 
-            if [[ "$row_count" == "ERROR" ]] || [[ -z "$row_count" ]]; then
-                fail "gold/$table/ exists but DuckDB could not read it as a Delta table"
-                info "Ensure your pipeline writes valid Delta Lake format (delta_log/ must be present)"
+            if [[ ! "$row_count" =~ ^[0-9]+$ ]]; then
+                fail "gold/$table/ exists but DuckDB could not return a valid row count"
+                info "Ensure your pipeline writes valid Delta Lake format (_delta_log/ must be present)"
             elif [[ "$row_count" -eq 0 ]]; then
                 fail "gold/$table/ is a valid Delta table but contains 0 rows"
             else
                 pass "gold/$table/ readable by DuckDB ($row_count rows)"
             fi
-        else
-            # Fall back to checking for Delta log presence
+         else
+            # Structural validation only; DuckDB read-back is unavailable.
             if [[ -d "$table_path/_delta_log" ]]; then
-                pass "gold/$table/ contains _delta_log/ (Delta format assumed valid; install duckdb for full check)"
+                pass "gold/$table/ contains _delta_log/ (Delta transaction log present)"
+                skip "gold/$table/ DuckDB read-back not performed (DuckDB unavailable)"
             else
                 fail "gold/$table/ found but _delta_log/ missing — not a valid Delta table"
                 info "Write using delta format in PySpark: df.write.format('delta').save(path)"
@@ -324,9 +444,9 @@ INSTALL delta;
 LOAD delta;
 
 -- Register Gold tables as views
-CREATE VIEW fact_transactions AS SELECT * FROM delta_scan('${OUTPUT_DIR}/gold/fact_transactions');
-CREATE VIEW dim_accounts      AS SELECT * FROM delta_scan('${OUTPUT_DIR}/gold/dim_accounts');
-CREATE VIEW dim_customers     AS SELECT * FROM delta_scan('${OUTPUT_DIR}/gold/dim_customers');
+CREATE VIEW fact_transactions AS SELECT * FROM delta_scan('${OUTPUT_DIR_DUCKDB}/gold/fact_transactions');
+CREATE VIEW dim_accounts      AS SELECT * FROM delta_scan('${OUTPUT_DIR_DUCKDB}/gold/dim_accounts');
+CREATE VIEW dim_customers     AS SELECT * FROM delta_scan('${OUTPUT_DIR_DUCKDB}/gold/dim_customers');
 
 -- Q1: Transaction volume by type (expected: 4 rows)
 SELECT 'Q1' AS query, COUNT(*) AS result_rows FROM (
@@ -352,33 +472,38 @@ SELECT 'Q3' AS query, COUNT(*) AS result_rows FROM (
 );
 DUCKDB_EOF
 )
-        QUERY_OUTPUT=$(echo "$DUCKDB_SCRIPT" | duckdb 2>/tmp/duckdb_queries.log || true)
+        set +e
+        QUERY_OUTPUT=$(echo "$DUCKDB_SCRIPT" | duckdb -csv -noheader 2>/tmp/duckdb_queries.log)
+        QUERY_STATUS=$?
+        set -e
 
-        if [[ $? -ne 0 ]] || grep -q "Error" /tmp/duckdb_queries.log 2>/dev/null; then
+        if [[ "$QUERY_STATUS" -ne 0 ]] || grep -q "Error" /tmp/duckdb_queries.log 2>/dev/null; then
             fail "One or more validation queries failed to execute"
             info "See /tmp/duckdb_queries.log for the error"
             tail -10 /tmp/duckdb_queries.log | sed 's/^/    /'
         else
-            # Q1: expect 4 rows (CREDIT, DEBIT, FEE, REVERSAL)
-            Q1_ROWS=$(echo "$QUERY_OUTPUT" | grep "^Q1" | awk '{print $NF}' || echo "0")
-            if [[ "$Q1_ROWS" == "4" ]]; then
-                pass "Q1 (transaction_type distribution) returned 4 rows as expected"
+            # Q1: expect all 4 transaction types
+            Q1_TYPES=$(echo "$QUERY_OUTPUT" | awk -F',' '$1 == "Q1" {print $2}')
+            if [[ "$Q1_TYPES" =~ ^[0-9]+$ ]] && [[ "$Q1_TYPES" == "4" ]]; then
+                pass "Q1 (transaction_type distribution) found all 4 expected transaction types"
             else
-                fail "Q1 returned $Q1_ROWS rows (expected 4 — one per transaction type: CREDIT, DEBIT, FEE, REVERSAL)"
+                fail "Q1 returned '${Q1_TYPES:-no result}' (expected 4 transaction types: CREDIT, DEBIT, FEE, REVERSAL)"
             fi
 
             # Q2: expect 0 orphaned accounts
-            Q2_ORPHANS=$(echo "$QUERY_OUTPUT" | grep "^Q2" | awk '{print $NF}' || echo "-1")
-            if [[ "$Q2_ORPHANS" == "0" ]]; then
+            Q2_ORPHANS=$(echo "$QUERY_OUTPUT" | awk -F',' '$1 == "Q2" {print $2}')
+            if [[ "$Q2_ORPHANS" =~ ^[0-9]+$ ]] && [[ "$Q2_ORPHANS" == "0" ]]; then
                 pass "Q2 (orphaned accounts) returned 0 — all accounts link to a customer"
             else
-                fail "Q2 returned $Q2_ORPHANS orphaned accounts (expected 0) — check dim_accounts.customer_id join to dim_customers.customer_id"
+                fail "Q2 returned '${Q2_ORPHANS:-no result}' (expected 0 orphaned accounts)"
             fi
 
-            # Q3: expect up to 9 rows (9 SA provinces)
-            Q3_ROWS=$(echo "$QUERY_OUTPUT" | grep "^Q3" | awk '{print $NF}' || echo "0")
-            if [[ "$Q3_ROWS" -ge 1 ]] && [[ "$Q3_ROWS" -le 9 ]]; then
-                pass "Q3 (province distribution) returned $Q3_ROWS province rows (expected ≤9)"
+            # Q3: expect between 1 and 9 provinces
+            Q3_ROWS=$(echo "$QUERY_OUTPUT" | awk -F',' '$1 == "Q3" {print $2}')
+            if [[ ! "$Q3_ROWS" =~ ^[0-9]+$ ]]; then
+                fail "Q3 returned '${Q3_ROWS:-no result}' (expected a numeric province count)"
+            elif [[ "$Q3_ROWS" -ge 1 ]] && [[ "$Q3_ROWS" -le 9 ]]; then
+                pass "Q3 (province distribution) returned $Q3_ROWS province rows (expected at most 9)"
             elif [[ "$Q3_ROWS" -eq 0 ]]; then
                 fail "Q3 returned 0 rows — province join produced no results"
             else
@@ -386,76 +511,173 @@ DUCKDB_EOF
             fi
         fi
     else
-        info "DuckDB not found on host — skipping query execution check"
+        skip "Validation query execution not performed (DuckDB unavailable)"
         info "Install DuckDB (https://duckdb.org) to enable this check"
         info "The scoring system always runs these queries; install duckdb before submitting"
     fi
 
     # ==========================================================================
-    # CHECK 6 (Stage 2+): DQ report exists and is valid JSON with required keys
+    # CHECK 6 (Stage 2+): DQ report structure and content
     # ==========================================================================
     if [[ "$STAGE" -ge 2 ]]; then
         header "Check 6: DQ report (Stage 2+)"
 
         DQ_REPORT="$OUTPUT_DIR/dq_report.json"
+        DQ_REPORT_WINDOWS="$(cygpath -w "$DQ_REPORT")"
 
         if [[ ! -f "$DQ_REPORT" ]]; then
             fail "dq_report.json not found at /data/output/dq_report.json"
-            info "Your pipeline must write this file at Stage 2+"
-        else
-            # Validate it parses as JSON and contains required top-level keys
-            if command -v python3 > /dev/null 2>&1; then
-                VALIDATION_RESULT=$(python3 - <<PYEOF 2>&1
-import json, sys
+        elif command -v python3 > /dev/null 2>&1; then
 
-required_keys = [
-    "total_records",
-    "clean_records",
-    "flagged_records",
-    "flag_counts",
-]
+            set +e
+            VALIDATION_RESULT=$(DQ_REPORT_WINDOWS="$DQ_REPORT_WINDOWS" python3 - <<'PYEOF' 2>&1
+import json
+import os
+import sys
+
+report_path = os.environ["DQ_REPORT_WINDOWS"]
+
+required_top_level = {
+    "$schema",
+    "run_timestamp",
+    "stage",
+    "source_record_counts",
+    "dq_issues",
+    "gold_layer_record_counts",
+    "execution_duration_seconds",
+}
+
+required_source_counts = {
+    "accounts_raw",
+    "transactions_raw",
+    "customers_raw",
+}
+
+required_gold_counts = {
+    "fact_transactions",
+    "dim_accounts",
+    "dim_customers",
+}
+
+required_issue_fields = {
+    "issue_type",
+    "records_affected",
+    "percentage_of_total",
+    "handling_action",
+    "records_in_output",
+}
 
 try:
-    with open("$DQ_REPORT") as f:
-        report = json.load(f)
-except json.JSONDecodeError as e:
-    print(f"INVALID_JSON: {e}")
+    with open(report_path, encoding="utf-8") as file:
+        report = json.load(file)
+except (OSError, json.JSONDecodeError) as error:
+    print(f"INVALID_REPORT: {error}")
     sys.exit(1)
 
-missing = [k for k in required_keys if k not in report]
+if not isinstance(report, dict):
+    print("INVALID_REPORT: Top-level JSON value must be an object")
+    sys.exit(1)
+
+missing = required_top_level - report.keys()
 if missing:
-    print(f"MISSING_KEYS: {', '.join(missing)}")
+    print(f"MISSING_KEYS: {', '.join(sorted(missing))}")
     sys.exit(1)
 
-flag_counts = report.get("flag_counts", {})
-if not isinstance(flag_counts, dict):
-    print("INVALID_FLAG_COUNTS: flag_counts must be a JSON object")
+if report["$schema"] != "nedbank-de-challenge/dq-report/v1":
+    print("INVALID_SCHEMA: Unexpected DQ report schema identifier")
     sys.exit(1)
 
-# Verify all total_records >= flagged_records (basic sanity)
-total = report.get("total_records", 0)
-flagged = report.get("flagged_records", 0)
-if total < flagged:
-    print(f"SANITY_FAIL: total_records ({total}) < flagged_records ({flagged})")
+if report["stage"] not in ("2", "3"):
+    print("INVALID_STAGE: Expected stage 2 or 3")
     sys.exit(1)
 
-print(f"OK: total={total}, clean={report.get('clean_records', 0)}, flagged={flagged}")
+for field in ("source_record_counts", "gold_layer_record_counts"):
+    if not isinstance(report[field], dict):
+        print(f"INVALID_FIELD: {field} must be an object")
+        sys.exit(1)
+
+missing_sources = required_source_counts - report["source_record_counts"].keys()
+if missing_sources:
+    print(f"MISSING_SOURCE_COUNTS: {', '.join(sorted(missing_sources))}")
+    sys.exit(1)
+
+missing_gold = required_gold_counts - report["gold_layer_record_counts"].keys()
+if missing_gold:
+    print(f"MISSING_GOLD_COUNTS: {', '.join(sorted(missing_gold))}")
+    sys.exit(1)
+
+for section in ("source_record_counts", "gold_layer_record_counts"):
+    for name, value in report[section].items():
+        if type(value) is not int or value < 0:
+            print(f"INVALID_COUNT: {section}.{name}")
+            sys.exit(1)
+
+duration = report["execution_duration_seconds"]
+if type(duration) is not int or duration < 0:
+    print("INVALID_DURATION: execution_duration_seconds must be a non-negative integer")
+    sys.exit(1)
+
+if not isinstance(report["run_timestamp"], str) or not report["run_timestamp"]:
+    print("INVALID_TIMESTAMP: run_timestamp must be a non-empty string")
+    sys.exit(1)
+
+issues = report["dq_issues"]
+if not isinstance(issues, list):
+    print("INVALID_DQ_ISSUES: dq_issues must be a list")
+    sys.exit(1)
+
+for index, issue in enumerate(issues):
+    if not isinstance(issue, dict):
+        print(f"INVALID_ISSUE: Entry {index} must be an object")
+        sys.exit(1)
+
+    missing_fields = required_issue_fields - issue.keys()
+    if missing_fields:
+        print(f"MISSING_ISSUE_FIELDS: Entry {index}: {', '.join(sorted(missing_fields))}")
+        sys.exit(1)
+
+    if not isinstance(issue["issue_type"], str) or not issue["issue_type"]:
+        print(f"INVALID_ISSUE_TYPE: Entry {index}")
+        sys.exit(1)
+
+    if not isinstance(issue["handling_action"], str) or not issue["handling_action"]:
+        print(f"INVALID_HANDLING_ACTION: Entry {index}")
+        sys.exit(1)
+
+    for field in ("records_affected", "records_in_output"):
+        value = issue[field]
+        if type(value) is not int or value < 0:
+            print(f"INVALID_ISSUE_COUNT: Entry {index}, field {field}")
+            sys.exit(1)
+
+    percentage = issue["percentage_of_total"]
+    if (
+        isinstance(percentage, bool)
+        or not isinstance(percentage, (int, float))
+        or not 0 <= percentage <= 100
+    ):
+        print(f"INVALID_PERCENTAGE: Entry {index}")
+        sys.exit(1)
+
+print(
+    "OK: "
+    f"stage={report['stage']}, "
+    f"source_counts={len(required_source_counts)}, "
+    f"dq_issues={len(issues)}, "
+    f"gold_counts={len(required_gold_counts)}"
+)
 PYEOF
 )
-                if echo "$VALIDATION_RESULT" | grep -q "^OK:"; then
-                    pass "dq_report.json is valid JSON with required keys ($VALIDATION_RESULT)"
-                else
-                    fail "dq_report.json validation failed: $VALIDATION_RESULT"
-                fi
+            set -e
+
+            if echo "$VALIDATION_RESULT" | grep -q "^OK:"; then
+                pass "DQ report structure and contents validated ($VALIDATION_RESULT)"
             else
-                # Minimal check: file is non-empty and looks like JSON
-                FIRST_CHAR=$(head -c 1 "$DQ_REPORT")
-                if [[ "$FIRST_CHAR" == "{" ]]; then
-                    pass "dq_report.json exists and appears to be a JSON object (install python3 for full validation)"
-                else
-                    fail "dq_report.json exists but does not start with '{' — may not be valid JSON"
-                fi
+                fail "DQ report validation failed: $VALIDATION_RESULT"
             fi
+
+        else
+            skip "DQ report validation not performed (Python 3 unavailable)"
         fi
     fi
 
@@ -469,6 +691,7 @@ PYEOF
 
         for table in "${STREAM_TABLES[@]}"; do
             TABLE_PATH="$OUTPUT_DIR/stream_gold/$table"
+            TABLE_PATH_DUCKDB="$(cygpath -m "$TABLE_PATH")"
 
             if [[ ! -d "$TABLE_PATH" ]]; then
                 fail "stream_gold/$table/ not found"
@@ -485,14 +708,18 @@ PYEOF
             PARQUET_COUNT=$(find "$TABLE_PATH" -name "*.parquet" | wc -l)
             if [[ "$PARQUET_COUNT" -gt 0 ]]; then
                 if $DUCKDB_AVAILABLE; then
-                    ROW_COUNT=$(duckdb -c "INSTALL delta; LOAD delta; SELECT COUNT(*) FROM delta_scan('${TABLE_PATH}');" 2>/dev/null | grep -E '^[0-9]+$' | head -1 || echo "0")
-                    if [[ "$ROW_COUNT" -gt 0 ]]; then
-                        pass "stream_gold/$table/ is a non-empty Delta table ($ROW_COUNT rows)"
+                    if ROW_COUNT=$(duckdb -csv -noheader -c "INSTALL delta; LOAD delta; SELECT COUNT(*) FROM delta_scan('${TABLE_PATH_DUCKDB}');" 2>/dev/null) && [[ "$ROW_COUNT" =~ ^[0-9]+$ ]]; then
+                        if [[ "$ROW_COUNT" -gt 0 ]]; then
+                            pass "stream_gold/$table/ is a non-empty Delta table ($ROW_COUNT rows)"
+                        else
+                            fail "stream_gold/$table/ is a Delta table but contains 0 rows"
+                        fi
                     else
-                        fail "stream_gold/$table/ is a Delta table but contains 0 rows"
+                        fail "stream_gold/$table/ exists but DuckDB could not read it as a Delta table"
                     fi
                 else
-                    pass "stream_gold/$table/ is a non-empty Delta table (${PARQUET_COUNT} parquet file(s))"
+                    pass "stream_gold/$table/ contains Parquet data files ($PARQUET_COUNT file(s))"
+                    skip "stream_gold/$table/ DuckDB read-back not performed (DuckDB unavailable)"
                 fi
             else
                 fail "stream_gold/$table/ has _delta_log/ but no parquet files — table is empty"
@@ -500,8 +727,6 @@ PYEOF
         done
     fi
 
-    # Clean up temporary output directory
-    rm -rf "$OUTPUT_DIR"
 fi
 
 # =============================================================================
@@ -511,17 +736,26 @@ echo ""
 echo -e "${BOLD}=== Test Summary ===${RESET}"
 echo "  Stage tested: $STAGE"
 
-if [[ $FAILURES -eq 0 ]]; then
-    echo -e "  ${GREEN}All checks passed.${RESET} You are ready to push your stage${STAGE}-submission tag."
-    echo ""
-    echo "  Next step:"
-    echo "    git tag -a stage${STAGE}-submission -m \"Stage ${STAGE} submission\""
-    echo "    git push origin stage${STAGE}-submission"
-    exit 0
-else
+echo "  PASS: $PASSES"
+echo "  FAIL: $FAILURES"
+echo "  SKIP: $SKIPPED"
+echo ""
+
+if [[ $FAILURES -gt 0 ]]; then
     echo -e "  ${RED}${FAILURES} check(s) failed.${RESET} Fix the issues above before submitting."
     echo ""
     echo "  The scoring system will record zero correctness points for any"
     echo "  stage where the container exits non-zero or outputs are absent."
     exit 1
+elif [[ $SKIPPED -gt 0 ]]; then
+    echo -e "  ${YELLOW}No failures detected, but validation is incomplete.${RESET}"
+    echo "  Resolve the skipped checks before treating this run as release-ready."
+    exit 0
+else
+    echo -e "  ${GREEN}All checks passed.${RESET} Validation is complete."
+    echo ""
+    echo "  Next step (after reviewing your changes and obtaining approval):"
+    echo "    git tag -a stage${STAGE}-submission -m \"Stage ${STAGE} submission\""
+    echo "    git push origin stage${STAGE}-submission"
+    exit 0
 fi
